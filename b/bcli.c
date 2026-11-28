@@ -22,7 +22,7 @@ int main(int argc, char **argv) {
     }
     if (argc >= 4 && !strcmp(argv[1], "build")) {             /* b build stream out.bin */
         uint64_t n; uint8_t *s = slurp(argv[2], &n); b_whole W; if (!s || b_build(s, n, &W)) { fprintf(stderr, "cannot build\n"); return 1; }
-        b_save(&W, argv[3]); uint64_t t = 0; for (int o = 0; o < B_SHAPES; o++) t += W.n[o];
+        b_save(&W, argv[3]); uint64_t t = b_views(&W);
         printf("%llu symbols (%u distinct, first met: ", (unsigned long long)n, W.nmet);
         for (int i = 0; i < W.nmet && i < 24; i++) putchar(W.first[i] >= 32 && W.first[i] < 127 ? W.first[i] : '?');
         printf("...); %llu views held -> %s (%llu bytes)\n", (unsigned long long)t, argv[3], (unsigned long long)b_size(&W)); return 0;

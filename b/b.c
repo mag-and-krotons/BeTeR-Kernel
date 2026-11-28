@@ -14,7 +14,6 @@ void b_shape(int o, int *a, int *b) {
     int k = 0; *a = *b = 0;
     for (int x = 0; x <= 4; x++) for (int y = 0; y <= 4; y++) { if (!x && !y) continue; if (k++ == o) { *a = x; *b = y; return; } }
 }
-
 uint64_t b_key(const uint8_t *s, uint64_t n, uint64_t t, int a, int b) {
     uint64_t before = 0, after = 0;
     for (int d = 1; d <= a; d++) before = before << 8 | s[(t + n - (uint64_t)d) % n];
@@ -27,6 +26,19 @@ static int paircmp(const void *x, const void *y) {
     const pair *p = x, *q = y;
     return p->k < q->k ? -1 : p->k > q->k ? 1 : (p->s < q->s ? -1 : p->s > q->s);
 }
+/* a table from sorted, distinct (view, symbol) pairs */
+static int from_pairs(const pair *p, uint64_t m, b_table *T) {
+    uint64_t u = 0; for (uint64_t i = 0; i < m; i++) if (!i || p[i].k != p[i - 1].k) u++;
+    T->n = u; T->ns = m;
+    T->k = malloc((u ? u : 1) * 8); T->off = malloc((u + 1) * 4); T->s = malloc(m ? m : 1);
+    if (!T->k || !T->off || !T->s) return -1;
+    uint64_t j = 0;
+    for (uint64_t i = 0; i < m; i++) {
+        if (!i || p[i].k != p[i - 1].k) { T->k[j] = p[i].k; T->off[j] = (uint32_t)i; j++; }
+        T->s[i] = (uint8_t)p[i].s;
+    }
+    T->off[u] = (uint32_t)m; return 0;
+}
 
 int b_build(const uint8_t *s, uint64_t n, b_whole *W) {
     memset(W, 0, sizeof *W);
@@ -37,25 +49,25 @@ int b_build(const uint8_t *s, uint64_t n, b_whole *W) {
         int a, b; b_shape(o, &a, &b);
         for (uint64_t t = 0; t < n; t++) { p[t].k = b_key(s, n, t, a, b); p[t].s = s[t]; }
         qsort(p, n, sizeof *p, paircmp);
-        uint64_t u = 0; for (uint64_t t = 0; t < n; t++) if (!t || p[t].k != p[t - 1].k) u++;
-        b_rec *r = calloc(u ? u : 1, sizeof *r); if (!r) return -1;
-        uint64_t j = (uint64_t)-1;
-        for (uint64_t t = 0; t < n; t++) {
-            if (!t || p[t].k != p[t - 1].k) { j++; r[j].k = p[t].k; }
-            r[j].m[p[t].s >> 6] |= 1ULL << (p[t].s & 63);
-        }
-        W->r[o] = r; W->n[o] = u;
+        uint64_t m = 0; for (uint64_t t = 0; t < n; t++) if (!t || paircmp(&p[t], &p[t - 1])) p[m++] = p[t];
+        if (from_pairs(p, m, &W->t[o])) return -1;
     }
     free(p); return 0;
 }
 
-static const char MAGIC[8] = { 'B', 'W', 'H', 'O', 'L', 'E', '4', 0 };
+static const char MAGIC[8] = { 'B', 'W', 'H', 'O', 'L', 'E', '5', 0 };
+#define HDR ((270 + 16 * B_SHAPES + 7) / 8 * 8)
 int b_save(const b_whole *W, const char *path) {
     FILE *f = fopen(path, "wb"); if (!f) return -1;
-    uint32_t sh = B_SHAPES, rs = sizeof(b_rec);
-    fwrite(MAGIC, 1, 8, f); fwrite(&sh, 4, 1, f); fwrite(&rs, 4, 1, f);
-    fwrite(&W->nmet, 2, 1, f); fwrite(W->first, 1, 256, f); fwrite(W->n, 8, B_SHAPES, f);
-    for (int o = 0; o < B_SHAPES; o++) fwrite(W->r[o], sizeof(b_rec), W->n[o], f);
+    uint32_t sh = B_SHAPES; fwrite(MAGIC, 1, 8, f); fwrite(&sh, 4, 1, f);
+    fwrite(&W->nmet, 2, 1, f); fwrite(W->first, 1, 256, f);
+    for (int o = 0; o < B_SHAPES; o++) { fwrite(&W->t[o].n, 8, 1, f); fwrite(&W->t[o].ns, 8, 1, f); }
+    static const uint8_t z0[8] = { 0 }; fwrite(z0, 1, HDR - (270 + 16 * B_SHAPES), f);              /* tables start 8-aligned */
+    for (int o = 0; o < B_SHAPES; o++) {
+        const b_table *T = &W->t[o];
+        fwrite(T->k, 8, T->n, f); fwrite(T->off, 4, T->n + 1, f); fwrite(T->s, 1, T->ns, f);
+        static const uint8_t z[8] = { 0 }; size_t pad = (8 - ((T->n + 1) * 4 + T->ns) % 8) % 8; fwrite(z, 1, pad, f);
+    }
     return fclose(f);
 }
 int b_open(b_whole *W, const char *path) {
@@ -64,71 +76,81 @@ int b_open(b_whole *W, const char *path) {
     struct stat st; if (fstat(fd, &st)) { close(fd); return -1; }
     char *c = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0); close(fd);
     if (c == MAP_FAILED) return -1;
-    if (memcmp(c, MAGIC, 8) || *(uint32_t *)(c + 8) != B_SHAPES || *(uint32_t *)(c + 12) != sizeof(b_rec)) { munmap(c, (size_t)st.st_size); return -2; }
-    memcpy(&W->nmet, c + 16, 2); memcpy(W->first, c + 18, 256); memcpy(W->n, c + 274, 8 * B_SHAPES);
-    char *p = c + 274 + 8 * B_SHAPES;
-    for (int o = 0; o < B_SHAPES; o++) { W->r[o] = (b_rec *)p; p += W->n[o] * sizeof(b_rec); }
+    if (memcmp(c, MAGIC, 8) || *(uint32_t *)(c + 8) != B_SHAPES) { munmap(c, (size_t)st.st_size); return -2; }
+    memcpy(&W->nmet, c + 12, 2); memcpy(W->first, c + 14, 256);
+    char *p = c + 270;
+    for (int o = 0; o < B_SHAPES; o++) { memcpy(&W->t[o].n, p, 8); memcpy(&W->t[o].ns, p + 8, 8); p += 16; }
+    p = c + HDR;
+    for (int o = 0; o < B_SHAPES; o++) {
+        b_table *T = &W->t[o];
+        T->k = (uint64_t *)p; p += T->n * 8; T->off = (uint32_t *)p; p += (T->n + 1) * 4; T->s = (uint8_t *)p; p += T->ns;
+        p += (8 - ((T->n + 1) * 4 + T->ns) % 8) % 8;
+    }
     W->map = c; W->maplen = (size_t)st.st_size; return 0;
 }
-static void meet_order(const b_whole *A, const b_whole *B, b_whole *out) {   /* provenance: A's order, then B's new symbols */
+static void meet_order(const b_whole *A, const b_whole *B, b_whole *out) {
     uint8_t seen[256] = { 0 }; out->nmet = 0;
     for (int i = 0; i < A->nmet; i++) { seen[A->first[i]] = 1; out->first[out->nmet++] = A->first[i]; }
     for (int i = 0; i < B->nmet; i++) if (!seen[B->first[i]]) { seen[B->first[i]] = 1; out->first[out->nmet++] = B->first[i]; }
 }
+/* walk two tables' (view, symbol) pairs in order; keep = 0: union, keep = 1: in A and not in B */
+static int combine(const b_table *A, const b_table *B, int only_a, b_table *out) {
+    pair *p = malloc((A->ns + B->ns + 1) * sizeof *p); if (!p) return -1;
+    uint64_t m = 0, i = 0, j = 0, ia = 0, ib = 0;
+    while (i < A->ns || j < B->ns) {
+        while (ia + 1 <= A->n && A->off[ia + 1] <= i) ia++;
+        while (ib + 1 <= B->n && B->off[ib + 1] <= j) ib++;
+        pair x = { 0, 0 }, y = { 0, 0 };
+        if (i < A->ns) { x.k = A->k[ia]; x.s = A->s[i]; }
+        if (j < B->ns) { y.k = B->k[ib]; y.s = B->s[j]; }
+        int c = i == A->ns ? 1 : j == B->ns ? -1 : paircmp(&x, &y);
+        if (c < 0) { p[m++] = x; i++; }
+        else if (c > 0) { if (!only_a) p[m++] = y; j++; }
+        else { if (!only_a) p[m++] = x; i++; j++; }
+    }
+    int rc = from_pairs(p, m, out); free(p); return rc;
+}
 int b_merge(const b_whole *A, const b_whole *B, b_whole *out) {
     memset(out, 0, sizeof *out); meet_order(A, B, out);
-    for (int o = 0; o < B_SHAPES; o++) {
-        b_rec *r = malloc((A->n[o] + B->n[o] + 1) * sizeof *r); if (!r) return -1;
-        uint64_t i = 0, j = 0, u = 0;
-        while (i < A->n[o] || j < B->n[o]) {
-            if (j == B->n[o] || (i < A->n[o] && A->r[o][i].k < B->r[o][j].k)) r[u++] = A->r[o][i++];
-            else if (i == A->n[o] || B->r[o][j].k < A->r[o][i].k) r[u++] = B->r[o][j++];
-            else { r[u] = A->r[o][i++]; for (int w = 0; w < 4; w++) r[u].m[w] |= B->r[o][j].m[w]; j++; u++; }
-        }
-        out->r[o] = r; out->n[o] = u;
-    }
+    for (int o = 0; o < B_SHAPES; o++) if (combine(&A->t[o], &B->t[o], 0, &out->t[o])) return -1;
     return 0;
 }
 int b_diff(const b_whole *A, const b_whole *B, b_whole *out) {
     memset(out, 0, sizeof *out); meet_order(A, A, out);
-    for (int o = 0; o < B_SHAPES; o++) {
-        b_rec *r = malloc((A->n[o] + 1) * sizeof *r); if (!r) return -1;
-        uint64_t i = 0, j = 0, u = 0;
-        for (; i < A->n[o]; i++) {
-            while (j < B->n[o] && B->r[o][j].k < A->r[o][i].k) j++;
-            b_rec x = A->r[o][i]; int keep = 1;
-            if (j < B->n[o] && B->r[o][j].k == x.k) { keep = 0; for (int w = 0; w < 4; w++) { x.m[w] &= ~B->r[o][j].m[w]; keep |= x.m[w] != 0; } }
-            if (keep) r[u++] = x;
-        }
-        out->r[o] = r; out->n[o] = u;
-    }
+    for (int o = 0; o < B_SHAPES; o++) if (combine(&A->t[o], &B->t[o], 1, &out->t[o])) return -1;
     return 0;
+}
+static uint64_t fnv(uint64_t h, const void *v, uint64_t len) {
+    const unsigned char *c = v; for (uint64_t i = 0; i < len; i++) { h ^= c[i]; h *= 1099511628211ULL; } return h;
 }
 uint64_t b_hash(const b_whole *W) {
     uint64_t h = 1469598103934665603ULL;
     for (int o = 0; o < B_SHAPES; o++) {
-        const unsigned char *c = (const unsigned char *)&W->n[o];
-        for (int i = 0; i < 8; i++) { h ^= c[i]; h *= 1099511628211ULL; }
-        c = (const unsigned char *)W->r[o];
-        for (uint64_t i = 0; i < W->n[o] * sizeof(b_rec); i++) { h ^= c[i]; h *= 1099511628211ULL; }
+        const b_table *T = &W->t[o];
+        h = fnv(h, &T->n, 8); h = fnv(h, &T->ns, 8); h = fnv(h, T->k, T->n * 8); h = fnv(h, T->off, (T->n + 1) * 4); h = fnv(h, T->s, T->ns);
     }
     return h;
 }
-uint64_t b_size(const b_whole *W) { uint64_t s = 274 + 8 * B_SHAPES; for (int o = 0; o < B_SHAPES; o++) s += W->n[o] * sizeof(b_rec); return s; }
-void b_free(b_whole *W) {
-    if (W->map) munmap(W->map, W->maplen); else for (int o = 0; o < B_SHAPES; o++) free(W->r[o]);
-    memset(W, 0, sizeof *W);
+uint64_t b_size(const b_whole *W) {
+    uint64_t s = HDR;
+    for (int o = 0; o < B_SHAPES; o++) { const b_table *T = &W->t[o]; uint64_t x = (T->n + 1) * 4 + T->ns; s += T->n * 8 + x + (8 - x % 8) % 8; }
+    return s;
 }
-static const b_rec *lookup(const b_rec *r, uint64_t n, uint64_t k) {
-    uint64_t lo = 0, hi = n; b_acts++;
-    while (lo < hi) { uint64_t mid = lo + (hi - lo) / 2; if (r[mid].k == k) { b_closures++; return &r[mid]; } if (r[mid].k < k) lo = mid + 1; else hi = mid; }
-    return NULL;
+uint64_t b_views(const b_whole *W) { uint64_t v = 0; for (int o = 0; o < B_SHAPES; o++) v += W->t[o].n; return v; }
+void b_free(b_whole *W) {
+    if (W->map) munmap(W->map, W->maplen);
+    else for (int o = 0; o < B_SHAPES; o++) { free(W->t[o].k); free(W->t[o].off); free(W->t[o].s); }
+    memset(W, 0, sizeof *W);
 }
 void b_read(const b_whole *W, const uint8_t *s, uint64_t n, uint64_t t, uint8_t sig[256]) {
     memset(sig, 0, 256);
     for (int o = 0; o < B_SHAPES; o++) {
         int a, b; b_shape(o, &a, &b);
-        const b_rec *r = lookup(W->r[o], W->n[o], b_key(s, n, t, a, b));
-        if (r) for (int x = 0; x < 256; x++) if (r->m[x >> 6] >> (x & 63) & 1) sig[x]++;
+        const b_table *T = &W->t[o]; uint64_t k = b_key(s, n, t, a, b), lo = 0, hi = T->n; b_acts++;
+        while (lo < hi) {
+            uint64_t mid = lo + (hi - lo) / 2;
+            if (T->k[mid] == k) { b_closures++; for (uint32_t i = T->off[mid]; i < T->off[mid + 1]; i++) sig[T->s[i]]++; break; }
+            if (T->k[mid] < k) lo = mid + 1; else hi = mid;
+        }
     }
 }

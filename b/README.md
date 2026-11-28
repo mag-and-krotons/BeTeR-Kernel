@@ -12,12 +12,25 @@ and independent of order.
     ./b apply theirs.bin delta.bin synced.bin
     ./b hash whole.bin
     ./b beat <command>                           # on the kernel's own clock
+    ./basm program.b                             # the B assembly
 
-## Verified
+## The B assembly (`basm`)
+
+Every instruction is one operation of the kernel; nothing else is defined. Registers W0..W7 (wholes), S0..S7 (streams),
+F (the closure flag), R (the symbol read).
+
+    STREAM Sd "path"   TEXT Sd "text"   BUILD Wd Ss   WHOLE Wd "path"   SAVE Ws "path"
+    MERGE Wd Wa Wb     DIFF Wd Wa Wb    READ Ws Sx pos   SAME Wa Wb   HASH Ws
+    PRINT "text"   SHOW   JMP L   JF L   JNF L   L:   HALT        ; comments
+
+`sync.b`: two peers send each other only what the other lacks, check they are the same state, and branch on it.
+`read.b`: read raw text from its dots against a whole built from raw text.
+
+## Verified (`verify.sh`, `basm sync.b`)
 - Against the Python circular reader (`reference_from_python.py`, run from BeTeR-GI): the whole of Webster as written
-  (21,985,787 symbols, 133 distinct) builds in 117 s; 200,000 raw Wikipedia symbols read in 3.1 s (4,800,000 acts);
-  the signal is **identical on every symbol**.
-- Two peers holding different texts (5.5 M symbols each) exchange only their differences: both reach the **same hash**
-  (79604e89be7ce92c), equal to the merge of both; applying a difference again changes nothing (`sync_test.sh`).
-- Open: a view costs 40 bytes on disk (its 256-symbol set), so wholes are large and differences between unrelated texts
-  are 61 % of a whole. Compacting the sets is the next step.
+  (21,985,787 symbols, 133 distinct) builds in 115 s into **384 MB** (each view: its key, an offset, and one byte per
+  symbol met); 200,000 raw Wikipedia symbols read in 2.4 s (4,800,000 acts); the signal is **identical on every symbol**.
+- Two peers holding different texts (5.5 M symbols each, 172 MB wholes) exchange only their differences (103 MB each
+  way): both reach the **same hash** (3e9d236e938c7436), equal to the merge in either order; applying again changes
+  nothing. The same program written in B assembly reaches the same hash.
+- Open: between unrelated texts the differences are still 60 % of a whole: most long views are unique to one text.
