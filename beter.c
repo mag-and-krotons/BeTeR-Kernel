@@ -59,6 +59,16 @@ int beter_obs_key(int o, const int8_t *w, int L, int p, beter_key *k) {
     return 1;
 }
 
+int beter_arr_key(int o, const int8_t *w, int p, beter_key *k) {
+    int a = o < 5 ? o : p;                               /* o = 5: the whole prefix */
+    if (p < a) return 0;
+    memset(k, 0, sizeof *k);
+    for (int d = 1; d <= a; d++) { int8_t v = BETER_LADDER2[w[p - d]]; for (int i = 0; i < 4; i++) k->v[i] += v * BETER_TWIST[d % 12][i]; }
+    k->s = o < 5 ? (uint8_t)(p == a) : (uint8_t)p;       /* where the arriving walk met the silence before the word */
+    k->e = 255;
+    return 1;
+}
+
 /* ---------------- whole ---------------- */
 static int keycmp(const beter_key *x, const beter_key *y) { return memcmp(x, y, sizeof(beter_key)); }
 static int reccmp(const void *x, const void *y) { return keycmp(&((const beter_rec *)x)->k, &((const beter_rec *)y)->k); }
@@ -66,12 +76,16 @@ static int reccmp(const void *x, const void *y) { return keycmp(&((const beter_r
 int beter_whole_build(const int8_t *letters, const int *lens, size_t nwords, beter_whole *W) {
     memset(W, 0, sizeof *W);
     size_t nl = 0; for (size_t i = 0; i < nwords; i++) nl += (size_t)lens[i];
-    for (int o = 0; o < BETER_NOBS; o++) {
-        beter_rec *r = malloc(nl * sizeof *r); if (!r) return -1;
+    for (int o = 0; o < BETER_NTAB; o++) {
+        beter_rec *r = malloc((nl + nwords) * sizeof *r); if (!r) return -1;
         size_t m = 0, off = 0;
         for (size_t i = 0; i < nwords; i++) {
             const int8_t *w = letters + off; int L = lens[i];
-            for (int p = 0; p < L; p++) if (beter_obs_key(o, w, L, p, &r[m].k)) { r[m].mask = 1u << w[p]; m++; }
+            if (o < BETER_NOBS) {
+                for (int p = 0; p < L; p++) if (beter_obs_key(o, w, L, p, &r[m].k)) { r[m].mask = 1u << w[p]; m++; }
+            } else if (L > 0) {                          /* what follows each prefix: a letter, or the end */
+                for (int p = 0; p <= L; p++) if (beter_arr_key(o - BETER_NOBS, w, p, &r[m].k)) { r[m].mask = 1u << (p < L ? w[p] : BETER_END); m++; }
+            }
             off += (size_t)L;
         }
         qsort(r, m, sizeof *r, reccmp);
@@ -85,14 +99,14 @@ int beter_whole_build(const int8_t *letters, const int *lens, size_t nwords, bet
     return 0;
 }
 
-static const char MAGIC[8] = { 'B', 'E', 'T', 'E', 'R', 'W', 'H', '1' };
+static const char MAGIC[8] = { 'B', 'E', 'T', 'E', 'R', 'W', 'H', '2' };
 
 int beter_whole_save(const beter_whole *W, const char *path) {
     FILE *f = fopen(path, "wb"); if (!f) return -1;
-    uint32_t nobs = BETER_NOBS, recsz = sizeof(beter_rec);
+    uint32_t nobs = BETER_NTAB, recsz = sizeof(beter_rec);
     fwrite(MAGIC, 1, 8, f); fwrite(&nobs, 4, 1, f); fwrite(&recsz, 4, 1, f);
-    fwrite(W->n, sizeof(uint64_t), BETER_NOBS, f);
-    for (int o = 0; o < BETER_NOBS; o++) fwrite(W->r[o], sizeof(beter_rec), W->n[o], f);
+    fwrite(W->n, sizeof(uint64_t), BETER_NTAB, f);
+    for (int o = 0; o < BETER_NTAB; o++) fwrite(W->r[o], sizeof(beter_rec), W->n[o], f);
     return fclose(f);
 }
 
@@ -103,19 +117,19 @@ int beter_whole_open(beter_whole *W, const char *path) {
     void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0); close(fd);
     if (m == MAP_FAILED) return -1;
     const char *c = m;
-    if (memcmp(c, MAGIC, 8) || *(const uint32_t *)(c + 8) != BETER_NOBS || *(const uint32_t *)(c + 12) != sizeof(beter_rec)) {
+    if (memcmp(c, MAGIC, 8) || *(const uint32_t *)(c + 8) != BETER_NTAB || *(const uint32_t *)(c + 12) != sizeof(beter_rec)) {
         munmap(m, (size_t)st.st_size); return -2;
     }
     memcpy(W->n, c + 16, sizeof W->n);
     const char *p = c + 16 + sizeof W->n;
-    for (int o = 0; o < BETER_NOBS; o++) { W->r[o] = (beter_rec *)p; p += W->n[o] * sizeof(beter_rec); }
+    for (int o = 0; o < BETER_NTAB; o++) { W->r[o] = (beter_rec *)p; p += W->n[o] * sizeof(beter_rec); }
     W->map = m; W->maplen = (size_t)st.st_size;
     return 0;
 }
 
 int beter_whole_merge(const beter_whole *A, const beter_whole *B, beter_whole *out) {
     memset(out, 0, sizeof *out);
-    for (int o = 0; o < BETER_NOBS; o++) {
+    for (int o = 0; o < BETER_NTAB; o++) {
         beter_rec *r = malloc((A->n[o] + B->n[o] + 1) * sizeof *r); if (!r) return -1;
         size_t i = 0, j = 0, u = 0;
         while (i < A->n[o] || j < B->n[o]) {
@@ -131,7 +145,7 @@ int beter_whole_merge(const beter_whole *A, const beter_whole *B, beter_whole *o
 
 void beter_whole_free(beter_whole *W) {
     if (W->map) munmap(W->map, W->maplen);
-    else for (int o = 0; o < BETER_NOBS; o++) free(W->r[o]);
+    else for (int o = 0; o < BETER_NTAB; o++) free(W->r[o]);
     memset(W, 0, sizeof *W);
 }
 
@@ -154,4 +168,25 @@ void beter_read(const beter_whole *W, const int8_t *w, int L, int p, uint8_t sig
         uint32_t m = lookup(W->r[o], W->n[o], &k);
         for (int c = 0; c < 26; c++) if (m >> c & 1u) sig[c]++;
     }
+}
+
+void beter_read_next(const beter_whole *W, const int8_t *w, int p, uint8_t sig[27]) {
+    memset(sig, 0, 27);
+    beter_key k;
+    for (int o = 0; o < BETER_NARR; o++) {
+        if (!beter_arr_key(o, w, p, &k)) continue;
+        uint32_t m = lookup(W->r[BETER_NOBS + o], W->n[BETER_NOBS + o], &k);
+        for (int c = 0; c < 27; c++) if (m >> c & 1u) sig[c]++;
+    }
+}
+
+uint64_t beter_whole_hash(const beter_whole *W) {        /* FNV-1a over the whole as it stands: a name, not a seal */
+    uint64_t h = 1469598103934665603ULL;
+    for (int o = 0; o < BETER_NTAB; o++) {
+        const unsigned char *b = (const unsigned char *)&W->n[o];
+        for (size_t i = 0; i < sizeof(uint64_t); i++) { h ^= b[i]; h *= 1099511628211ULL; }
+        b = (const unsigned char *)W->r[o];
+        for (size_t i = 0; i < W->n[o] * sizeof(beter_rec); i++) { h ^= b[i]; h *= 1099511628211ULL; }
+    }
+    return h;
 }

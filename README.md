@@ -17,6 +17,10 @@ The reading kernel of the BeTeR structure in C99: no dependencies, integers only
     ./beter merge a.bin b.bin out.bin
     ./beter read whole.bin words.txt index.bin out.bin   # 26-letter signal for each listed letter
     ./beter band 13 - 6                      # (1, 3) = 7
+    ./beter hash whole.bin                   # one exact name for the state of a whole
+    ./beter audit whole.bin words.txt qu_lity    # where each observer's reading returns
+    ./beter send whole.bin message.txt out.b     # only the remainder travels
+    ./beter receive whole.bin out.b got.txt      # refuses unless its whole is the sender's
 
 ## Verified
 
@@ -25,5 +29,16 @@ The reading kernel of the BeTeR structure in C99: no dependencies, integers only
 - Its 26-letter signal is **identical, letter for letter, to the Python reference reader** of BeTeR-GI
   (`gi/superpose.py`) on all 451,109 letters. `tests_reference_from_python.py` produces the reference.
 - A whole built from two halves and merged, in either order, is **byte-identical** to the whole built in one go.
+
+## 3, 2, 4 and then 1 (`run_tests.sh`; whole: all of Webster, 3.57 M words)
+
+- **Edge**: the whole is 78 MB on disk, the program 26 KB; a full `ask` (open, read, print) takes 0.7 ms.
+- **Merge without coordination**: three peers merged as (1+2)+3, (3+2)+1 and 2+(1+3) give the same hash as the whole
+  built at once (4751d3060a9978aa); a peer alone differs.
+- **Audit**: `qu_lity -> a`, with the word where each of 15 observers returns (e.g. the whole word at "quAlity").
+- **Only the remainder**: 376,086 Wikipedia words sent against Webster and received **identical**; a receiver holding a
+  different whole refuses. Size: 1,397,673 bytes against 2,107,948 raw, but gzip -9 gives 664,172, xz -9 533,420 and
+  bzip2 -9 521,532. The superposed signal from sets of letters is too flat to rank: the true symbol comes first only
+  17.8 % of the time (6.46 bits per letter).
 
 Licence: CC BY 4.0.
