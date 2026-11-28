@@ -13,6 +13,10 @@ and independent of order.
     ./b hash whole.bin
     ./b beat <command>                           # on the kernel's own clock
     ./basm program.b                             # the B assembly
+    ./b count text.txt state.cnt                 # how often each symbol followed each arriving view (0..5 before)
+    ./b send state.cnt message out.bm            # only the remainder travels; both states grow as it passes
+    ./b receive state.cnt out.bm got             # refuses unless its state is the sender's
+    ./b audit whole.bin source "text" pos        # where each observer of that symbol returns in the source
 
 ## The B assembly (`basm`)
 
@@ -21,6 +25,7 @@ F (the closure flag), R (the symbol read).
 
     STREAM Sd "path"   TEXT Sd "text"   BUILD Wd Ss   WHOLE Wd "path"   SAVE Ws "path"
     MERGE Wd Wa Wb     DIFF Wd Wa Wb    READ Ws Sx pos   SAME Wa Wb   HASH Ws
+    COUNTS Cd Ss   CLOAD Cd "path"   SEND Cs Ss "out"   RECV Cs "in" Sd   AUDIT Ws Ss Sx pos
     PRINT "text"   SHOW   JMP L   JF L   JNF L   L:   HALT        ; comments
 
 `sync.b`: two peers send each other only what the other lacks, check they are the same state, and branch on it.
@@ -33,4 +38,17 @@ F (the closure flag), R (the symbol read).
 - Two peers holding different texts (5.5 M symbols each, 172 MB wholes) exchange only their differences (103 MB each
   way): both reach the **same hash** (3e9d236e938c7436), equal to the merge in either order; applying again changes
   nothing. The same program written in B assembly reaches the same hash.
+- **Only the remainder, on raw text** (`msg_test.sh`): 2,378,130 bytes of Wikipedia exactly as written, arithmetic-coded
+  in integers against a count state; sender and receiver end on the same state hash; every round trip identical; a
+  receiver with another state refuses.
+
+  | state | bytes | bits per symbol |
+  |---|---|---|
+  | empty, growing with the message | **552,377** | 1.858 |
+  | Webster's counts, growing | 611,640 | 2.057 |
+  | Webster's counts, fixed | 1,044,188 | 3.513 |
+  | bzip2 -9 / xz -9 / gzip -9 | 596,621 / 619,816 / 782,736 | |
+
+  A state built only from the message itself reads it best: Webster's 1913 conventions (and WikiText's own spacing) are
+  another system's definitions, and starting from them costs more than they give.
 - Open: between unrelated texts the differences are still 60 % of a whole: most long views are unique to one text.

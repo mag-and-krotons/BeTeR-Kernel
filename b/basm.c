@@ -6,16 +6,20 @@
  *   MERGE Wd Wa Wb      union, exact in any order      DIFF Wd Wa Wb      what Wa holds that Wb lacks
  *   READ Ws Sx pos      read the symbol at pos from its dot: F = 1 if any observer returns, R = the peak if single
  *   SAME Wa Wb          F = 1 if the two wholes are the same state (hash)
+ *   COUNTS Cd Ss        how often each symbol followed each arriving view     CLOAD Cd "path"
+ *   SEND Cs Ss "out"    only the remainder travels, both states growing   RECV Cs "in" Sd   F = 1 if accepted
+ *   AUDIT Ws Ss Sx pos  where each observer of that symbol returns in source Ss
  *   HASH Ws   PRINT "text"   SHOW    JMP L   JF L   JNF L   L:   HALT          ; comments
  */
 #define _POSIX_C_SOURCE 200809L
 #include "b.h"
+#include "bc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 typedef struct { uint8_t *s; uint64_t n; } stream;
-static b_whole W[8]; static int Wset[8]; static stream S[8]; static int F = 0, R = -1;
+static b_whole W[8]; static int Wset[8]; static bc_counts C[8]; static stream S[8]; static int F = 0, R = -1;
 static char *lines[4096]; static int nl = 0;
 static int tok(char *l, char *t[8]) {
     int k = 0; char *p = l;
@@ -56,6 +60,19 @@ int main(int argc, char **argv) {
             for (int i = 0; mx && i < 256; i++) if (sig[i] == mx) { cnt++; at = i; }
             F = mx > 0; R = cnt == 1 ? at : -1; }
         else if (!strcmp(op, "SAME")) F = b_hash(&W[reg(t[1], 'W')]) == b_hash(&W[reg(t[2], 'W')]);
+        else if (!strcmp(op, "COUNTS")) bc_build(S[reg(t[2], 'S')].s, S[reg(t[2], 'S')].n, &C[reg(t[1], 'C')]);
+        else if (!strcmp(op, "CLOAD")) { if (bc_open(&C[reg(t[1], 'C')], t[2])) { fprintf(stderr, "cannot open %s\n", t[2]); return 1; } }
+        else if (!strcmp(op, "SEND")) { uint64_t bits, after; stream *x = &S[reg(t[2], 'S')];
+            bc_send(&C[reg(t[1], 'C')], 1, x->s, x->n, t[3], &bits, &after);
+            printf("sent %llu symbols in %llu bits; state after %016llx\n", (unsigned long long)x->n, (unsigned long long)bits, (unsigned long long)after); }
+        else if (!strcmp(op, "RECV")) { uint64_t n, after; uint8_t *m; int rc = bc_receive(&C[reg(t[1], 'C')], 1, t[2], &m, &n, &after);
+            F = rc == 0; if (F) { int d = reg(t[3], 'S'); S[d].s = m; S[d].n = n;
+                printf("received %llu symbols; state after %016llx\n", (unsigned long long)n, (unsigned long long)after); } }
+        else if (!strcmp(op, "AUDIT")) { uint8_t sig[256]; stream *src = &S[reg(t[2], 'S')], *q = &S[reg(t[3], 'S')]; uint64_t qp = (uint64_t)atoll(t[4]);
+            b_whole *w = &W[reg(t[1], 'W')]; b_read(w, q->s, q->n, qp, sig); int mx = 0; for (int i = 0; i < 256; i++) if (sig[i] > mx) mx = sig[i];
+            for (int o = 0; o < B_SHAPES; o++) { int a, bb; b_shape(o, &a, &bb); uint64_t want = b_key(q->s, q->n, qp, a, bb);
+                for (uint64_t u = 0; u < src->n; u++) if (sig[src->s[u]] == mx && mx && b_key(src->s, src->n, u, a, bb) == want) {
+                    printf("  observer %d before, %d after: returns at %llu\n", a, bb, (unsigned long long)u); break; } } }
         else if (!strcmp(op, "HASH")) printf("%016llx\n", (unsigned long long)b_hash(&W[reg(t[1], 'W')]));
         else if (!strcmp(op, "PRINT")) printf("%s\n", t[1]);
         else if (!strcmp(op, "SHOW")) { if (R >= 0) printf("read '%c'\n", R >= 32 && R < 127 ? R : '?'); else printf(F ? "read: several\n" : "read: nothing returns\n"); }
