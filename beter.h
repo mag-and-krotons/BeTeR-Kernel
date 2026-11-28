@@ -43,7 +43,8 @@ int  beter_arr_key(int o, const int8_t *w, int p, beter_key *k);
 
 /* ---- whole ---- */
 typedef struct { beter_key k; uint32_t mask; } beter_rec;          /* the letters met where this walk returns */
-typedef struct { uint64_t n[BETER_NTAB]; beter_rec *r[BETER_NTAB]; void *map; size_t maplen; } beter_whole;
+typedef struct { beter_key k; uint32_t c[27]; } beter_crec;       /* how often each symbol followed this arriving walk */
+typedef struct { uint64_t n[BETER_NTAB]; beter_rec *r[BETER_NOBS]; beter_crec *cr[BETER_NARR]; void *map; size_t maplen; } beter_whole;
 /* words: letters 0..25, one word after another; lens: each word's length (0 = an unknown word, a silence) */
 int  beter_whole_build(const int8_t *letters, const int *lens, size_t nwords, beter_whole *W);
 int  beter_whole_save(const beter_whole *W, const char *path);
@@ -55,6 +56,10 @@ uint64_t beter_whole_hash(const beter_whole *W);                   /* one exact 
 /* ---- read ---- */
 /* superposed signal for letter p of word w: sig[c] = number of observers whose returns hold letter c */
 void beter_read(const beter_whole *W, const int8_t *w, int L, int p, uint8_t sig[26]);
-/* superposed signal for what follows the first p letters of a word: 26 letters and the word's end */
-void beter_read_next(const beter_whole *W, const int8_t *w, int p, uint8_t sig[27]);
+/* what follows the first p letters of a word (26 letters and the word's end), as integer frequencies summing to
+   at most 65536: from the shortest arriving walk to the whole prefix, each walk keeping open, for symbols it never
+   met, a share set by how many distinct symbols it has met (Witten-Bell). Integers only, the same on every machine. */
+void beter_next_freq(const beter_whole *W, const int8_t *w, int p, uint32_t F[27]);
+/* the kernel's own clock: acts (an observer closing against the whole) and closures (acts whose walk returns) */
+extern uint64_t beter_acts, beter_closures;
 #endif

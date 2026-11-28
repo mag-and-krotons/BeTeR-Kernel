@@ -29,27 +29,43 @@ static int load_words(const char *path, int8_t **letters, int **lens, size_t *nw
 typedef struct { FILE *f; uint8_t byte; int n; uint64_t bits; } bitw;
 static void putbit(bitw *b, int v) { b->byte = (uint8_t)(b->byte << 1 | (v & 1)); b->bits++; if (++b->n == 8) { fputc(b->byte, b->f); b->byte = 0; b->n = 0; } }
 static void flushbits(bitw *b) { while (b->n) putbit(b, 0); }
-static void put_gamma(bitw *b, uint32_t N) {              /* N >= 1: k zeros, then N in k + 1 bits */
-    int k = 0; while ((N >> (k + 1)) != 0) k++;
-    for (int i = 0; i < k; i++) putbit(b, 0);
-    for (int i = k; i >= 0; i--) putbit(b, (int)(N >> i) & 1);
-}
 typedef struct { FILE *f; int byte, n; } bitr;
 static int getbit(bitr *b) { if (b->n == 0) { b->byte = fgetc(b->f); if (b->byte == EOF) return -1; b->n = 8; } b->n--; return (b->byte >> b->n) & 1; }
-static int64_t get_gamma(bitr *b) {
-    int k = 0, v; while ((v = getbit(b)) == 0) k++;
-    if (v < 0) return -1;
-    uint32_t N = 1; for (int i = 0; i < k; i++) { int x = getbit(b); if (x < 0) return -1; N = N << 1 | (uint32_t)x; }
-    return N;
+/* ---- arithmetic coding in 32-bit integers (Witten, Neal, Cleary): the same result on every machine ---- */
+#define AC_HALF 0x80000000ULL
+#define AC_Q1   0x40000000ULL
+#define AC_Q3   0xC0000000ULL
+typedef struct { uint64_t low, high, pending; bitw *b; } acenc;
+static void ac_bit(acenc *e, int v) { putbit(e->b, v); while (e->pending) { putbit(e->b, !v); e->pending--; } }
+static void ac_encode(acenc *e, uint32_t cl, uint32_t ch, uint32_t T) {
+    uint64_t range = e->high - e->low + 1;
+    e->high = e->low + range * ch / T - 1; e->low = e->low + range * cl / T;
+    for (;;) {
+        if (e->high < AC_HALF) ac_bit(e, 0);
+        else if (e->low >= AC_HALF) { ac_bit(e, 1); e->low -= AC_HALF; e->high -= AC_HALF; }
+        else if (e->low >= AC_Q1 && e->high < AC_Q3) { e->pending++; e->low -= AC_Q1; e->high -= AC_Q1; }
+        else break;
+        e->low <<= 1; e->high = e->high << 1 | 1;
+    }
 }
-/* the order in which the reader meets the 27 symbols: strongest signal first, then a..z, end */
-static int rank_of(const uint8_t sig[27], int sym) {
-    int r = 0; for (int c = 0; c < 27; c++) if (sig[c] > sig[sym] || (sig[c] == sig[sym] && c < sym)) r++;
-    return r;
-}
-static int sym_at(const uint8_t sig[27], int rank) {
-    for (int c = 0; c < 27; c++) if (rank_of(sig, c) == rank) return c;
-    return -1;
+static void ac_finish(acenc *e) { e->pending++; ac_bit(e, e->low >= AC_Q1); }
+typedef struct { uint64_t low, high, value; bitr *b; } acdec;
+static int nextbit(bitr *b) { int v = getbit(b); return v < 0 ? 0 : v; }
+static void ac_start(acdec *d) { d->low = 0; d->high = 0xFFFFFFFFULL; d->value = 0; for (int i = 0; i < 32; i++) d->value = d->value << 1 | (uint64_t)nextbit(d->b); }
+static int ac_decode(acdec *d, const uint32_t F[27]) {
+    uint32_t cum[28]; cum[0] = 0; for (int s = 0; s < 27; s++) cum[s + 1] = cum[s] + F[s];
+    uint32_t T = cum[27]; uint64_t range = d->high - d->low + 1;
+    uint64_t count = ((d->value - d->low + 1) * T - 1) / range;
+    int s = 0; while (s < 26 && cum[s + 1] <= count) s++;
+    d->high = d->low + range * cum[s + 1] / T - 1; d->low = d->low + range * cum[s] / T;
+    for (;;) {
+        if (d->high < AC_HALF) {}
+        else if (d->low >= AC_HALF) { d->low -= AC_HALF; d->high -= AC_HALF; d->value -= AC_HALF; }
+        else if (d->low >= AC_Q1 && d->high < AC_Q3) { d->low -= AC_Q1; d->high -= AC_Q1; d->value -= AC_Q1; }
+        else break;
+        d->low <<= 1; d->high = d->high << 1 | 1; d->value = d->value << 1 | (uint64_t)nextbit(d->b);
+    }
+    return s;
 }
 
 static void peak(const uint8_t sig[26], char *out) {
@@ -58,8 +74,18 @@ static void peak(const uint8_t sig[26], char *out) {
     out[k] = 0;
 }
 
+#include <time.h>
 int main(int argc, char **argv) {
     beter_init();
+    if (argc >= 3 && !strcmp(argv[1], "beat")) {              /* beter beat <any command>: the kernel's own clock */
+        struct timespec t0, t1; beter_acts = beter_closures = 0;
+        clock_gettime(CLOCK_MONOTONIC, &t0); int rc = main(argc - 1, argv + 1); clock_gettime(CLOCK_MONOTONIC, &t1);
+        double sec = (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
+        fprintf(stderr, "beat: %llu acts, %llu closures (%.2f%%), %.3f s on this machine: %.2f million acts per second\n",
+                (unsigned long long)beter_acts, (unsigned long long)beter_closures,
+                beter_acts ? 100.0 * (double)beter_closures / (double)beter_acts : 0.0, sec, (double)beter_acts / sec / 1e6);
+        return rc;
+    }
     if (argc >= 4 && !strcmp(argv[1], "build")) {             /* beter build words.txt whole.bin */
         int8_t *s; int *L; size_t n; beter_whole W;
         if (load_words(argv[2], &s, &L, &n)) { perror(argv[2]); return 1; }
@@ -110,36 +136,36 @@ int main(int argc, char **argv) {
         if (beter_whole_open(&W, argv[2]) || load_words(argv[3], &s, &L, &n)) { fprintf(stderr, "cannot open\n"); return 1; }
         FILE *fo = fopen(argv[4], "wb"); uint64_t h = beter_whole_hash(&W), nw = 0, nl = 0;
         for (size_t i = 0; i < n; i++) if (L[i]) nw++;
-        fwrite("B1", 1, 2, fo); fwrite(&h, 8, 1, fo); fwrite(&nw, 8, 1, fo);
-        bitw b = { fo, 0, 0, 0 }; size_t off = 0; uint64_t closed = 0, syms = 0;
+        fwrite("B3", 1, 2, fo); fwrite(&h, 8, 1, fo); fwrite(&nw, 8, 1, fo);
+        bitw b = { fo, 0, 0, 0 }; acenc e = { 0, 0xFFFFFFFFULL, 0, &b }; size_t off = 0;
         for (size_t i = 0; i < n; i++) {
             if (L[i]) for (int p = 0; p <= L[i]; p++) {
-                uint8_t sig[27]; beter_read_next(&W, s + off, p, sig);
-                int sym = p < L[i] ? s[off + p] : BETER_END, r = rank_of(sig, sym);
-                put_gamma(&b, (uint32_t)r + 1); closed += r == 0; syms++;
+                uint32_t F[27], cl = 0; beter_next_freq(&W, s + off, p, F);
+                int sym = p < L[i] ? s[off + p] : BETER_END, T = 0;
+                for (int x = 0; x < 27; x++) { if (x < sym) cl += F[x]; T += (int)F[x]; }
+                ac_encode(&e, cl, cl + F[sym], (uint32_t)T);
             }
             off += (size_t)L[i]; nl += (uint64_t)L[i];
         }
-        flushbits(&b); fclose(fo);
-        printf("%llu words, %llu letters: %llu bits sent (%.3f per letter, ends included); first in the signal: %.2f%% of symbols\n",
-               (unsigned long long)nw, (unsigned long long)nl, (unsigned long long)b.bits, (double)b.bits / (double)nl, 100.0 * (double)closed / (double)syms);
+        ac_finish(&e); flushbits(&b); fclose(fo);
+        printf("%llu words, %llu letters: %llu bits sent (%.3f per letter, word ends included)\n",
+               (unsigned long long)nw, (unsigned long long)nl, (unsigned long long)b.bits, (double)b.bits / (double)nl);
         return 0;
     }
     if (argc >= 5 && !strcmp(argv[1], "receive")) {           /* beter receive whole.bin in.b out.txt */
         beter_whole W; if (beter_whole_open(&W, argv[2])) { fprintf(stderr, "cannot open %s\n", argv[2]); return 1; }
         FILE *fi = fopen(argv[3], "rb"), *fo = fopen(argv[4], "w"); char mg[2]; uint64_t h, nw;
-        if (fread(mg, 1, 2, fi) != 2 || mg[0] != 'B' || mg[1] != '1' || fread(&h, 8, 1, fi) != 1 || fread(&nw, 8, 1, fi) != 1) { fprintf(stderr, "not a B message\n"); return 1; }
+        if (fread(mg, 1, 2, fi) != 2 || mg[0] != 'B' || mg[1] != '3' || fread(&h, 8, 1, fi) != 1 || fread(&nw, 8, 1, fi) != 1) { fprintf(stderr, "not a B message\n"); return 1; }
         if (h != beter_whole_hash(&W)) {
             fprintf(stderr, "refused: the message was read against whole %016llx, this whole is %016llx\n",
                     (unsigned long long)h, (unsigned long long)beter_whole_hash(&W)); return 3;
         }
-        bitr b = { fi, 0, 0 };
+        bitr b = { fi, 0, 0 }; acdec d = { 0, 0, 0, &b }; ac_start(&d);
         for (uint64_t i = 0; i < nw; i++) {
             int8_t w[64]; int p = 0;
             for (;;) {
-                uint8_t sig[27]; beter_read_next(&W, w, p, sig);
-                int64_t g = get_gamma(&b); if (g < 1) { fprintf(stderr, "truncated\n"); return 1; }
-                int sym = sym_at(sig, (int)(g - 1));
+                uint32_t F[27]; beter_next_freq(&W, w, p, F);
+                int sym = ac_decode(&d, F);
                 if (sym == BETER_END || p == 63) break;
                 w[p++] = (int8_t)sym;
             }
@@ -174,7 +200,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     fprintf(stderr, "beter build words.txt whole.bin | merge a.bin b.bin out.bin | ask whole.bin qu_lity |\n"
-                    "      read whole.bin words.txt index.bin out.bin | band 13 - 6 | hash whole.bin |\n"
+                    "      read whole.bin words.txt index.bin out.bin | band 13 - 6 | hash whole.bin | beat <command> |\n"
                     "      send whole.bin message.txt out.b | receive whole.bin in.b out.txt | audit whole.bin words.txt qu_lity\n");
     return 2;
 }
