@@ -26,7 +26,7 @@ and independent of order.
     ./b rebuild STORE NAME OUT                   # check out, check every file, build, report the binaries' hashes
     ./b meet STORE [--listen PORT --for SECONDS] [--reach HOST:PORT]... [--reach-known]
     ./b mail STORE @ID file                      # mail is a source: it travels with whoever meets
-    ./b inbox STORE   |   ./b id STORE
+    ./b inbox STORE   |   ./b id STORE           # a node's id is its public key; its secret stays in its store
 
 ## The B assembly (`basm`)
 
@@ -118,4 +118,13 @@ F (the closure flag), R (the symbol read).
   it. P and R were never online together, yet R received the release and P's mail (29 sources, 92,408 bytes of text,
   carried as about 33,600 bytes each hop), rebuilt the same binaries, and knew P's address. A second meeting sends only
   the greetings (634 bytes).
+- **Each node's own key** (`sig_test.sh`, `tests/run.sh`). SHA-512 is written from FIPS 180-4, its constants generated
+  from their definition by `gen_sha512_consts.py` (exact integer roots of the first primes); Ed25519 is written from
+  RFC 8032, with d, the square root of -1 and the base point (y = 4/5) computed from their definitions. Both match the
+  standard test vectors (SHA-512: four; Ed25519: RFC 8032 tests 1-3, and altered signatures or messages are refused).
+  A node's id is its public key. Releases are signed by the node that makes them (the signature is its own source);
+  mail is signed by its sender; at every meeting each side signs the other's fresh challenge with the key behind the
+  id it claims. Carried from P to R through Q (never online together), R found P's release and mail valid, and caught
+  both of Q's forgeries (a signature claiming P signed Q's release; a mail claiming to be from P): NOT VALID. Q,
+  claiming P's id at a meeting, could not sign R's challenge, and the meeting stopped.
 

@@ -12,6 +12,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "bc.h"
 #include "sha256.h"
+#include "ed25519.h"
 #include <sys/stat.h>
 #include <errno.h>
 #include <sys/select.h>
@@ -95,6 +96,9 @@ static int sync_as(int fd, store *S, int client) {
    A release is a manifest, itself a source:  "B release 1" / "parent <sha256|none>" / "file <sha256> <source> <size> <path>"...
    Its SHA-256 is the release's name. Files travel as sources; every file is checked against the manifest on checkout. */
 typedef struct { char path[512]; } fpath;
+static void sign_release(const char *dir, const uint8_t *man, uint64_t mn, const char *name);
+static void node_id(const char *dir, char id[65]);
+static int unhex(const char *h, uint8_t *o, int n);
 static void walk(const char *root, const char *rel, fpath **v, int *n, int *cap) {
     char dir[1024]; snprintf(dir, sizeof dir, "%s%s%s", root, *rel ? "/" : "", rel);
     DIR *d = opendir(dir); if (!d) return; struct dirent *e;
@@ -152,7 +156,8 @@ static int release_main(int argc, char **argv) {
             ml += (size_t)sprintf(man + ml, "file %s %016llx %llu %s\n", hex, (unsigned long long)id, (unsigned long long)n, v[i].path); free(t);
         }
         char name[65]; sha256_hex((uint8_t *)man, ml, name); add_source(argv[2], (uint8_t *)man, ml);
-        printf("release %s: %d files\n", name, nf); return 0;
+        sign_release(argv[2], (uint8_t *)man, ml, name); char me[65]; node_id(argv[2], me);
+        printf("release %s: %d files, signed by @%.12s\n", name, nf, me); return 0;
     }
     if (argc >= 3 && !strcmp(argv[1], "releases")) {           /* b releases STORE */
         if (store_load(&S, argv[2])) { perror(argv[2]); return 1; }
@@ -160,7 +165,18 @@ static int release_main(int argc, char **argv) {
             uint64_t n; uint8_t *t = source_text(S.dir, S.id[i], &n); if (!t || !is_manifest(t, n)) { free(t); continue; }
             char name[65], parent[80] = "?"; sha256_hex(t, n, name); sscanf((char *)t + 12, "parent %79s", parent);
             int files = 0; for (uint64_t k = 0; k + 5 < n; k++) if (t[k] == '\n' && !memcmp(t + k + 1, "file ", 5)) files++;
-            printf("%s  %d files  parent %.16s\n", name, files, parent); free(t);
+            printf("%s  %d files  parent %.16s", name, files, parent);
+            int sigs = 0;
+            for (int j = 0; j < S.n; j++) {
+                uint64_t sn; uint8_t *st = source_text(S.dir, S.id[j], &sn); char of[80], by[80], sg[160];
+                if (st && sn > 8 && !memcmp(st, "B sig 1\n", 8) && sscanf((char *)st + 8, "of %79s by %79s sig %159s", of, by, sg) == 3 && !strcmp(of, name)) {
+                    uint8_t pk[32], sig[64]; int ok = !unhex(by, pk, 32) && !unhex(sg, sig, 64) && ed25519_verify(sig, t, n, pk);
+                    printf("  signed by @%.12s %s", by, ok ? "(valid)" : "(NOT VALID)"); sigs++;
+                }
+                free(st);
+            }
+            if (!sigs) printf("  unsigned");
+            printf("\n"); free(t);
         }
         return 0;
     }
@@ -189,12 +205,26 @@ static int release_main(int argc, char **argv) {
    what the other lacks, as remainder against the sources both already hold. The lower id sends first: a rule on
    content, not a role. Mail is a source like any other, so it travels with whoever meets. */
 typedef struct { char id[65]; char addr[64]; } peer;
-static void node_id(const char *dir, char id[65]) {
-    char p[1024]; snprintf(p, sizeof p, "%s/node.id", dir); FILE *f = fopen(p, "r");
-    if (f && fscanf(f, "%64s", id) == 1) { fclose(f); return; }
+static void tohex(const uint8_t *d, int n, char *o) { for (int i = 0; i < n; i++) sprintf(o + 2 * i, "%02x", d[i]); o[2 * n] = 0; }
+static int unhex(const char *h, uint8_t *o, int n) { for (int i = 0; i < n; i++) if (sscanf(h + 2 * i, "%2hhx", &o[i]) != 1) return -1; return 0; }
+/* a node's key: its secret stays in its store (readable only by its owner); its public key is its id */
+static void node_key(const char *dir, uint8_t seed[32], uint8_t pk[32]) {
+    char p[1024]; snprintf(p, sizeof p, "%s/node.key", dir); FILE *f = fopen(p, "r"); char h[80];
+    if (f && fscanf(f, "%64s", h) == 1 && !unhex(h, seed, 32)) { fclose(f); ed25519_public(pk, seed); return; }
     if (f) fclose(f);
-    uint8_t seed[32]; FILE *r = fopen("/dev/urandom", "rb"); if (!r || fread(seed, 1, 32, r) != 32) { fprintf(stderr, "no randomness\n"); exit(1); } fclose(r);
-    sha256_hex(seed, 32, id); mkdir(dir, 0755); f = fopen(p, "w"); fprintf(f, "%s\n", id); fclose(f);
+    FILE *r = fopen("/dev/urandom", "rb"); if (!r || fread(seed, 1, 32, r) != 32) { fprintf(stderr, "no randomness\n"); exit(1); } fclose(r);
+    mkdir(dir, 0755); f = fopen(p, "w"); tohex(seed, 32, h); fprintf(f, "%s\n", h); fclose(f); chmod(p, 0600);
+    ed25519_public(pk, seed);
+}
+static void node_id(const char *dir, char id[65]) {
+    uint8_t seed[32], pk[32]; node_key(dir, seed, pk); tohex(pk, 32, id);
+    char p[1024]; snprintf(p, sizeof p, "%s/node.id", dir); FILE *f = fopen(p, "w"); if (f) { fprintf(f, "%s\n", id); fclose(f); }
+}
+/* a signature is a source: "B sig 1\nof <release name>\nby <public key>\nsig <signature of the manifest>\n" */
+static void sign_release(const char *dir, const uint8_t *man, uint64_t mn, const char *name) {
+    uint8_t seed[32], pk[32], sig[64]; node_key(dir, seed, pk); ed25519_sign(sig, man, mn, seed, pk);
+    char by[65], sh[129], t[512]; tohex(pk, 32, by); tohex(sig, 64, sh);
+    int k = snprintf(t, sizeof t, "B sig 1\nof %s\nby %s\nsig %s\n", name, by, sh); add_source(dir, (uint8_t *)t, (uint64_t)k);
 }
 static int read_peers(const char *dir, peer *P, int max) {
     char p[1024]; snprintf(p, sizeof p, "%s/peers.txt", dir); FILE *f = fopen(p, "r"); int n = 0; if (!f) return 0;
@@ -220,11 +250,22 @@ static int meet_on(int fd, const char *dir, const char *myaddr, tally *T) {
     /* 1. who each is, where it can be reached, whom it knows, what it holds: small, both write then read */
     char addr[64] = { 0 }; snprintf(addr, 64, "%s", myaddr ? myaddr : "");
     uint32_t k = (uint32_t)np, ns = (uint32_t)S.n;
+    uint8_t mine[32], theirs_n[32]; FILE *rnd = fopen("/dev/urandom", "rb"); if (!rnd || fread(mine, 1, 32, rnd) != 32) return -1; fclose(rnd);
+    const char *claim = getenv("B_CLAIM"); if (claim) snprintf(me, 65, "%s", claim);      /* only for testing an impostor */
+    if (wr(fd, mine, 32) || rd(fd, theirs_n, 32)) return -1;
     if (wr(fd, me, 64) || wr(fd, addr, 64) || wr(fd, &k, 4) || wr(fd, P, sizeof(peer) * k) || wr(fd, &ns, 4) || wr(fd, S.id, 8 * ns)) return -1;
     T->wire += 136 + sizeof(peer) * k + 8 * ns;
     char them[65] = { 0 }, taddr[64]; uint32_t tk, tn; static uint64_t tid[MAXSRC];
     if (rd(fd, them, 64) || rd(fd, taddr, 64) || rd(fd, &tk, 4) || tk > MAXPEERS || rd(fd, Q, sizeof(peer) * tk) || rd(fd, &tn, 4) || tn > MAXSRC || rd(fd, tid, 8 * tn)) return -1;
     them[64] = 0; taddr[63] = 0;
+    {   /* each proves it holds the key behind the id it claims: it signs the other's challenge with both ids */
+        uint8_t seed[32], pk[32], sig[64], their_sig[64], msg[160]; node_key(dir, seed, pk);
+        memcpy(msg, theirs_n, 32); memcpy(msg + 32, me, 64); memcpy(msg + 96, them, 64); ed25519_sign(sig, msg, 160, seed, pk);
+        if (wr(fd, sig, 64) || rd(fd, their_sig, 64)) return -1;
+        memcpy(msg, mine, 32); memcpy(msg + 32, them, 64); memcpy(msg + 96, me, 64);
+        uint8_t tpk[32]; if (unhex(them, tpk, 32) || !ed25519_verify(their_sig, msg, 160, tpk)) {
+            printf("  @%.12s could not prove it holds the key for the id it claims: meeting stopped\n", them); return -1; }
+    }
     /* 2. what both hold: the state every remainder is read against, the same on both sides */
     static const bc_counts *ic[MAXSRC]; static bc_text ix[MAXSRC]; int ni = 0;
     for (int i = 0; i < S.n; i++) for (uint32_t j = 0; j < tn; j++) if (tid[j] == S.id[i]) { ic[ni] = S.p[i]; ix[ni] = S.x[i]; ni++; break; }
@@ -259,7 +300,7 @@ static int meet_on(int fd, const char *dir, const char *myaddr, tally *T) {
     np = add_peer(P, np, MAXPEERS, them, taddr, me);
     for (uint32_t i = 0; i < tk; i++) np = add_peer(P, np, MAXPEERS, Q[i].id, Q[i].addr, me);
     write_peers(dir, P, np);
-    printf("  met %.12s: gave %d, got %d sources; %llu bytes from me on the wire; I now know %d peers\n",
+    printf("  met @%.12s (proved): gave %d, got %d sources; %llu bytes from me on the wire; I now know %d peers\n",
            them, T->gave, T->got, (unsigned long long)T->wire, np);
     return 0;
 }
@@ -301,17 +342,22 @@ static int mail_main(int argc, char **argv) {
     if (!strcmp(argv[1], "mail") && argc >= 5) {               /* b mail STORE @TO file */
         uint64_t n; uint8_t *body = slurp(argv[4], &n); if (!body) { perror(argv[4]); return 1; }
         const char *to = argv[3][0] == '@' ? argv[3] + 1 : argv[3];
-        size_t hl = 64 + strlen(to) + 70; uint8_t *t = malloc(hl + n); int k = sprintf((char *)t, "B mail 1\nto %s\nfrom %s\n\n", to, me);
-        memcpy(t + k, body, n); uint64_t id = add_source(argv[2], t, (uint64_t)k + n);
+        uint8_t *signed_part = malloc(n + 300); int sk = sprintf((char *)signed_part, "to %s\nfrom %s\n\n", to, me); memcpy(signed_part + sk, body, n);
+        uint8_t seed[32], pk[32], sig[64]; node_key(argv[2], seed, pk); ed25519_sign(sig, signed_part, (uint64_t)sk + n, seed, pk); char sh[129]; tohex(sig, 64, sh);
+        uint8_t *t = malloc(n + 600); int k = sprintf((char *)t, "B mail 2\nto %s\nfrom %s\nsig %s\n\n", to, me, sh);
+        memcpy(t + k, body, n); uint64_t id = add_source(argv[2], t, (uint64_t)k + n); free(signed_part);
         printf("mail to @%.12s held as source %016llx; it travels with whoever meets\n", to, (unsigned long long)id); return 0;
     }
     if (!strcmp(argv[1], "inbox")) {                            /* b inbox STORE */
         static store S; store_load(&S, argv[2]); int k = 0;
         for (int i = 0; i < S.n; i++) {
             uint64_t n; uint8_t *t = source_text(S.dir, S.id[i], &n); if (!t) continue;
-            char to[80] = "", from[80] = "";
-            if (n > 9 && !memcmp(t, "B mail 1\n", 9) && sscanf((char *)t + 9, "to %79s from %79s", to, from) == 2 && !strncmp(me, to, strlen(to))) {
-                char *body = strstr((char *)t, "\n\n"); printf("from @%.12s: %.*s", from, body ? (int)(n - (uint64_t)(body + 2 - (char *)t)) : 0, body ? body + 2 : ""); k++;
+            char to[80] = "", from[80] = "", sg[160] = "";
+            if (n > 9 && !memcmp(t, "B mail 2\n", 9) && sscanf((char *)t + 9, "to %79s from %79s sig %159s", to, from, sg) == 3 && !strncmp(me, to, strlen(to))) {
+                char *body = strstr((char *)t, "\n\n"); uint64_t bl = body ? n - (uint64_t)(body + 2 - (char *)t) : 0;
+                uint8_t *sp = malloc(bl + 300); int sk = sprintf((char *)sp, "to %s\nfrom %s\n\n", to, from); if (bl) memcpy(sp + sk, body + 2, bl);
+                uint8_t pk[32], sig[64]; int ok = !unhex(from, pk, 32) && !unhex(sg, sig, 64) && ed25519_verify(sig, sp, (uint64_t)sk + bl, pk); free(sp);
+                printf("from @%.12s %s: %.*s", from, ok ? "(signature valid)" : "(SIGNATURE NOT VALID)", (int)bl, body ? body + 2 : ""); k++;
             }
             free(t);
         }
