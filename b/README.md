@@ -24,7 +24,7 @@ and independent of order.
     ./b release STORE DIR [PARENT]               # B carries code: a manifest of SHA-256 names, itself a source
     ./b releases STORE                           # the releases a store holds, with their parents
     ./b rebuild STORE NAME OUT                   # check out, check every file, build, report the binaries' hashes
-    ./b meet STORE [--listen PORT --for SECONDS] [--reach HOST:PORT]... [--reach-known]
+    ./b meet STORE [--listen [ADDR:]PORT --for SECONDS] [--as HOST:PORT] [--reach HOST:PORT]... [--reach-known]
     ./b mail STORE @ID file                      # mail is a source: it travels with whoever meets
     ./b inbox STORE   |   ./b id STORE           # a node's id is its public key; its secret stays in its store
 
@@ -127,4 +127,9 @@ F (the closure flag), R (the symbol read).
   id it claims. Carried from P to R through Q (never online together), R found P's release and mail valid, and caught
   both of Q's forgeries (a signature claiming P signed Q's release; a mail claiming to be from P): NOT VALID. Q,
   claiming P's id at a meeting, could not sign R's challenge, and the meeting stopped.
+- **Off one machine** (`net_test.sh`). A node chooses where to listen (`--listen PORT`: every interface, IPv6 and IPv4
+  together, else IPv4; or `--listen ADDR:PORT`) and what address to share (`--as`, or the address the machine faces
+  outward with, found without sending a packet). Peers are reached by name or address, IPv4 or IPv6; an absent peer is
+  given up after a few seconds, and a peer that vanishes ends its meeting cleanly. Over the machine's real address,
+  Q met P and then R (reached by name); R learned P's real address through Q; the signed release arrived valid.
 

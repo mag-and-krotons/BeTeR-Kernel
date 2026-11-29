@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <sys/select.h>
+#include <netdb.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -204,7 +205,7 @@ static int release_main(int argc, char **argv) {
    says who it is, where it can be reached if it chooses, the peers it knows and the sources it holds; then each sends
    what the other lacks, as remainder against the sources both already hold. The lower id sends first: a rule on
    content, not a role. Mail is a source like any other, so it travels with whoever meets. */
-typedef struct { char id[65]; char addr[64]; } peer;
+typedef struct { char id[65]; char addr[96]; } peer;
 static void tohex(const uint8_t *d, int n, char *o) { for (int i = 0; i < n; i++) sprintf(o + 2 * i, "%02x", d[i]); o[2 * n] = 0; }
 static int unhex(const char *h, uint8_t *o, int n) { for (int i = 0; i < n; i++) if (sscanf(h + 2 * i, "%2hhx", &o[i]) != 1) return -1; return 0; }
 /* a node's key: its secret stays in its store (readable only by its owner); its public key is its id */
@@ -228,7 +229,7 @@ static void sign_release(const char *dir, const uint8_t *man, uint64_t mn, const
 }
 static int read_peers(const char *dir, peer *P, int max) {
     char p[1024]; snprintf(p, sizeof p, "%s/peers.txt", dir); FILE *f = fopen(p, "r"); int n = 0; if (!f) return 0;
-    while (n < max && fscanf(f, "%64s %63s", P[n].id, P[n].addr) == 2) n++;
+    while (n < max && fscanf(f, "%64s %95s", P[n].id, P[n].addr) == 2) n++;
     fclose(f); return n;
 }
 static void write_peers(const char *dir, const peer *P, int n) {
@@ -238,8 +239,8 @@ static void write_peers(const char *dir, const peer *P, int n) {
 }
 static int add_peer(peer *P, int n, int max, const char *id, const char *addr, const char *self) {
     if (!strcmp(id, self)) return n;
-    for (int i = 0; i < n; i++) if (!strcmp(P[i].id, id)) { if (addr[0] && strcmp(addr, "-")) snprintf(P[i].addr, 64, "%s", addr); return n; }
-    if (n < max) { snprintf(P[n].id, 65, "%s", id); snprintf(P[n].addr, 64, "%s", addr[0] ? addr : "-"); n++; }
+    for (int i = 0; i < n; i++) if (!strcmp(P[i].id, id)) { if (addr[0] && strcmp(addr, "-")) snprintf(P[i].addr, 96, "%s", addr); return n; }
+    if (n < max) { snprintf(P[n].id, 65, "%s", id); snprintf(P[n].addr, 96, "%s", addr[0] ? addr : "-"); n++; }
     return n;
 }
 #define MAXPEERS 1024
@@ -248,16 +249,16 @@ static int meet_on(int fd, const char *dir, const char *myaddr, tally *T) {
     static store S; store_load(&S, dir); char me[65]; node_id(dir, me);
     static peer P[MAXPEERS], Q[MAXPEERS]; int np = read_peers(dir, P, MAXPEERS);
     /* 1. who each is, where it can be reached, whom it knows, what it holds: small, both write then read */
-    char addr[64] = { 0 }; snprintf(addr, 64, "%s", myaddr ? myaddr : "");
+    char addr[96] = { 0 }; snprintf(addr, 96, "%s", myaddr ? myaddr : "");
     uint32_t k = (uint32_t)np, ns = (uint32_t)S.n;
     uint8_t mine[32], theirs_n[32]; FILE *rnd = fopen("/dev/urandom", "rb"); if (!rnd || fread(mine, 1, 32, rnd) != 32) return -1; fclose(rnd);
     const char *claim = getenv("B_CLAIM"); if (claim) snprintf(me, 65, "%s", claim);      /* only for testing an impostor */
     if (wr(fd, mine, 32) || rd(fd, theirs_n, 32)) return -1;
-    if (wr(fd, me, 64) || wr(fd, addr, 64) || wr(fd, &k, 4) || wr(fd, P, sizeof(peer) * k) || wr(fd, &ns, 4) || wr(fd, S.id, 8 * ns)) return -1;
-    T->wire += 136 + sizeof(peer) * k + 8 * ns;
-    char them[65] = { 0 }, taddr[64]; uint32_t tk, tn; static uint64_t tid[MAXSRC];
-    if (rd(fd, them, 64) || rd(fd, taddr, 64) || rd(fd, &tk, 4) || tk > MAXPEERS || rd(fd, Q, sizeof(peer) * tk) || rd(fd, &tn, 4) || tn > MAXSRC || rd(fd, tid, 8 * tn)) return -1;
-    them[64] = 0; taddr[63] = 0;
+    if (wr(fd, me, 64) || wr(fd, addr, 96) || wr(fd, &k, 4) || wr(fd, P, sizeof(peer) * k) || wr(fd, &ns, 4) || wr(fd, S.id, 8 * ns)) return -1;
+    T->wire += 168 + sizeof(peer) * k + 8 * ns;
+    char them[65] = { 0 }, taddr[96]; uint32_t tk, tn; static uint64_t tid[MAXSRC];
+    if (rd(fd, them, 64) || rd(fd, taddr, 96) || rd(fd, &tk, 4) || tk > MAXPEERS || rd(fd, Q, sizeof(peer) * tk) || rd(fd, &tn, 4) || tn > MAXSRC || rd(fd, tid, 8 * tn)) return -1;
+    them[64] = 0; taddr[95] = 0;
     {   /* each proves it holds the key behind the id it claims: it signs the other's challenge with both ids */
         uint8_t seed[32], pk[32], sig[64], their_sig[64], msg[160]; node_key(dir, seed, pk);
         memcpy(msg, theirs_n, 32); memcpy(msg + 32, me, 64); memcpy(msg + 96, them, 64); ed25519_sign(sig, msg, 160, seed, pk);
@@ -304,34 +305,84 @@ static int meet_on(int fd, const char *dir, const char *myaddr, tally *T) {
            them, T->gave, T->got, (unsigned long long)T->wire, np);
     return 0;
 }
+
+/* ---- the network, as each node chooses it ---- */
+static void split_hostport(const char *s, char *host, size_t hn, char *port, size_t pn) {   /* host:port, [v6]:port, or port */
+    const char *c;
+    if (s[0] == '[' && (c = strchr(s, ']'))) { snprintf(host, hn, "%.*s", (int)(c - s - 1), s + 1); snprintf(port, pn, "%s", c[1] == ':' ? c + 2 : ""); return; }
+    if ((c = strrchr(s, ':')) && strchr(s, ':') == c) { snprintf(host, hn, "%.*s", (int)(c - s), s); snprintf(port, pn, "%s", c + 1); return; }
+    host[0] = 0; snprintf(port, pn, "%s", s);
+}
+static void timeouts(int fd, int secs) { struct timeval tv = { secs, 0 }; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv); }
+static int reach_peer(const char *where, int secs) {          /* -1 if not there now */
+    char host[256], port[16]; split_hostport(where, host, sizeof host, port, sizeof port);
+    struct addrinfo hints = { 0 }, *res, *a; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host[0] ? host : "localhost", port, &hints, &res)) return -1;
+    int fd = -1;
+    for (a = res; a; a = a->ai_next) {
+        fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol); if (fd < 0) continue;
+        int fl = fcntl(fd, F_GETFL, 0); fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        int rc = connect(fd, a->ai_addr, a->ai_addrlen);
+        if (rc && errno == EINPROGRESS) {
+            fd_set w; FD_ZERO(&w); FD_SET(fd, &w); struct timeval tv = { secs, 0 }; int err = 0; socklen_t el = sizeof err;
+            rc = select(fd + 1, NULL, &w, NULL, &tv) == 1 && !getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) && !err ? 0 : -1;
+        }
+        if (!rc) { fcntl(fd, F_SETFL, fl); timeouts(fd, 60); break; }
+        close(fd); fd = -1;
+    }
+    freeaddrinfo(res); return fd;
+}
+static int listen_at(const char *where) {                     /* PORT (every interface: v6 and v4 together, else v4) or ADDR:PORT */
+    char host[256], port[16]; split_hostport(where, host, sizeof host, port, sizeof port);
+    int fams[2] = { host[0] ? AF_UNSPEC : AF_INET6, AF_INET };
+    for (int f = 0; f < (host[0] ? 1 : 2); f++) {
+        struct addrinfo hints = { 0 }, *res, *a; hints.ai_family = fams[f]; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_PASSIVE;
+        if (getaddrinfo(host[0] ? host : NULL, port, &hints, &res)) continue;
+        for (a = res; a; a = a->ai_next) {
+            int ls = socket(a->ai_family, a->ai_socktype, a->ai_protocol); if (ls < 0) continue;
+            int one = 1, zero = 0; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            if (a->ai_family == AF_INET6) setsockopt(ls, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
+            if (!bind(ls, a->ai_addr, a->ai_addrlen) && !listen(ls, 16)) { freeaddrinfo(res); return ls; }
+            close(ls);
+        }
+        freeaddrinfo(res);
+    }
+    return -1;
+}
+static void own_address(char *out, size_t n, const char *port) {   /* the address this machine faces outward with; no packet is sent */
+    int fd = socket(AF_INET, SOCK_DGRAM, 0); struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_port = htons(9);
+    inet_pton(AF_INET, "192.0.2.1", &a.sin_addr); struct sockaddr_in me; socklen_t l = sizeof me; char ip[64] = "127.0.0.1";
+    if (fd >= 0 && !connect(fd, (struct sockaddr *)&a, sizeof a) && !getsockname(fd, (struct sockaddr *)&me, &l)) inet_ntop(AF_INET, &me.sin_addr, ip, sizeof ip);
+    if (fd >= 0) close(fd);
+    snprintf(out, n, "%s:%s", ip, port);
+}
 static int meet_main(int argc, char **argv) {
-    /* b meet STORE [--listen PORT --for SECONDS] [--reach HOST:PORT]... [--reach-known] */
-    const char *dir = argv[2]; int port = 0, secs = 0, known = 0; const char *reach[64]; int nr = 0;
+    /* b meet STORE [--listen [ADDR:]PORT --for SECONDS] [--as HOST:PORT] [--reach HOST:PORT]... [--reach-known] */
+    const char *dir = argv[2], *lis = NULL, *as = NULL; int secs = 0, known = 0; const char *reach[64]; int nr = 0;
     for (int i = 3; i < argc; i++) {
-        if (!strcmp(argv[i], "--listen") && i + 1 < argc) port = atoi(argv[++i]);
+        if (!strcmp(argv[i], "--listen") && i + 1 < argc) lis = argv[++i];
         else if (!strcmp(argv[i], "--for") && i + 1 < argc) secs = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--as") && i + 1 < argc) as = argv[++i];
         else if (!strcmp(argv[i], "--reach") && i + 1 < argc && nr < 64) reach[nr++] = argv[++i];
         else if (!strcmp(argv[i], "--reach-known")) known = 1;
     }
-    mkdir(dir, 0755); char me[65]; node_id(dir, me); char myaddr[64] = ""; if (port) snprintf(myaddr, 64, "127.0.0.1:%d", port);
-    printf("node %.12s (%s)\n", me, port ? "reachable while it chooses" : "not listening");
+    mkdir(dir, 0755); char me[65]; node_id(dir, me); char myaddr[256] = "";
+    if (lis) { if (as) snprintf(myaddr, sizeof myaddr, "%s", as);
+               else { char h[256], p[16]; split_hostport(lis, h, sizeof h, p, sizeof p); if (h[0] && strcmp(h, "0.0.0.0") && strcmp(h, "::")) snprintf(myaddr, sizeof myaddr, "%s", lis); else own_address(myaddr, sizeof myaddr, p); } }
+    printf("node %.12s (%s%s)\n", me, lis ? "reachable while it chooses, as " : "not listening", lis ? myaddr : "");
     if (known) { static peer P[MAXPEERS]; int np = read_peers(dir, P, MAXPEERS); for (int i = 0; i < np && nr < 64; i++) if (strcmp(P[i].addr, "-")) reach[nr++] = strdup(P[i].addr); }
     for (int i = 0; i < nr; i++) {
-        char host[64]; int pp; if (sscanf(reach[i], "%63[^:]:%d", host, &pp) != 2) continue;
-        struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)pp); inet_pton(AF_INET, host, &a.sin_addr);
-        int fd = socket(AF_INET, SOCK_STREAM, 0); if (connect(fd, (struct sockaddr *)&a, sizeof a)) { printf("  %s is not there now\n", reach[i]); close(fd); continue; }
-        tally T = { 0, 0, 0 }; meet_on(fd, dir, myaddr, &T); close(fd);
+        int fd = reach_peer(reach[i], 5); if (fd < 0) { printf("  %s is not there now\n", reach[i]); continue; }
+        tally T = { 0, 0, 0 }; if (meet_on(fd, dir, myaddr, &T)) printf("  the meeting with %s ended early\n", reach[i]); close(fd);
     }
-    if (port && secs > 0) {
-        int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-        struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        if (bind(ls, (struct sockaddr *)&a, sizeof a) || listen(ls, 8)) { perror("listen"); return 1; }
+    if (lis && secs > 0) {
+        int ls = listen_at(lis); if (ls < 0) { fprintf(stderr, "cannot listen at %s\n", lis); return 1; }
         time_t until = time(NULL) + secs;
         while (time(NULL) < until) {
             fd_set r; FD_ZERO(&r); FD_SET(ls, &r); struct timeval tv = { 1, 0 };
             if (select(ls + 1, &r, NULL, NULL, &tv) <= 0) continue;
-            int fd = accept(ls, NULL, NULL); if (fd < 0) continue;
-            tally T = { 0, 0, 0 }; meet_on(fd, dir, myaddr, &T); close(fd);
+            int fd = accept(ls, NULL, NULL); if (fd < 0) continue; timeouts(fd, 60);
+            tally T = { 0, 0, 0 }; if (meet_on(fd, dir, myaddr, &T)) printf("  a meeting ended early\n"); close(fd);
         }
         close(ls); printf("node %.12s stops listening, as it decided\n", me);
     }
