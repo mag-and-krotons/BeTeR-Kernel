@@ -63,11 +63,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(op, "COUNTS")) bc_build(S[reg(t[2], 'S')].s, S[reg(t[2], 'S')].n, &C[reg(t[1], 'C')]);
         else if (!strcmp(op, "CLOAD")) { if (bc_open(&C[reg(t[1], 'C')], t[2])) { fprintf(stderr, "cannot open %s\n", t[2]); return 1; } }
         else if (!strcmp(op, "SEND")) { uint64_t bits, after; stream *x = &S[reg(t[2], 'S')];
-            bc_send(&C[reg(t[1], 'C')], 1, x->s, x->n, t[3], &bits, &after);
-            printf("sent %llu symbols in %llu bits; state after %016llx\n", (unsigned long long)x->n, (unsigned long long)bits, (unsigned long long)after); }
-        else if (!strcmp(op, "RECV")) { uint64_t n, after; uint8_t *m; int rc = bc_receive(&C[reg(t[1], 'C')], 1, t[2], &m, &n, &after);
+            const bc_counts *cs = &C[reg(t[1], 'C')]; bc_send(&cs, 1, 1, x->s, x->n, t[3], &bits); after = bc_state(&cs, 1);
+            printf("sent %llu symbols in %llu bits; read against state %016llx\n", (unsigned long long)x->n, (unsigned long long)bits, (unsigned long long)after); }
+        else if (!strcmp(op, "RECV")) { uint64_t n, after; uint8_t *m; const bc_counts *cs = &C[reg(t[1], 'C')]; int rc = bc_receive(&cs, 1, 1, t[2], &m, &n); after = bc_state(&cs, 1);
             F = rc == 0; if (F) { int d = reg(t[3], 'S'); S[d].s = m; S[d].n = n;
-                printf("received %llu symbols; state after %016llx\n", (unsigned long long)n, (unsigned long long)after); } }
+                printf("received %llu symbols; read against state %016llx\n", (unsigned long long)n, (unsigned long long)after); } }
         else if (!strcmp(op, "AUDIT")) { uint8_t sig[256]; stream *src = &S[reg(t[2], 'S')], *q = &S[reg(t[3], 'S')]; uint64_t qp = (uint64_t)atoll(t[4]);
             b_whole *w = &W[reg(t[1], 'W')]; b_read(w, q->s, q->n, qp, sig); int mx = 0; for (int i = 0; i < 256; i++) if (sig[i] > mx) mx = sig[i];
             for (int o = 0; o < B_SHAPES; o++) { int a, bb; b_shape(o, &a, &bb); uint64_t want = b_key(q->s, q->n, qp, a, bb);

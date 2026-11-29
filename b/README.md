@@ -17,6 +17,9 @@ and independent of order.
     ./b send state.cnt message out.bm            # only the remainder travels; both states grow as it passes
     ./b receive state.cnt out.bm got             # refuses unless its state is the sender's
     ./b audit whole.bin source "text" pos        # where each observer of that symbol returns in the source
+    ./b store add STORE text.txt                 # a source, named by the hash of its counts
+    ./b node serve PORT STORE OUT                # wait for a peer: sync, then receive messages
+    ./b node send HOST PORT STORE message        # sync, then send only the remainder; both states must agree
 
 ## The B assembly (`basm`)
 
@@ -51,4 +54,12 @@ F (the closure flag), R (the symbol read).
 
   A state built only from the message itself reads it best: Webster's 1913 conventions (and WikiText's own spacing) are
   another system's definitions, and starting from them costs more than they give.
+- **Nodes over TCP** (`node_test.sh`). A state is a set of sources, each named by its own hash; syncing sends only the
+  sources the other lacks. Three stores, each holding two of three Webster sources, synced pairwise: all reach one state
+  (bbbdddd93290c53a, three sources, none counted twice); a second sync sends nothing but its 36-byte greeting. Then
+  2,378,130 bytes of Wikipedia travel as 611,640 bytes; the receiver's text is identical, and both nodes add it as a
+  source and reach the same state (d54f9b282d8c8dad). Sent again, the same text costs 506,608 bytes, and the state does
+  not change: a source already held is not added twice.
+- Open: a text both sides already hold should cost almost nothing; with views of at most 5 symbols it still costs
+  1.70 bits per symbol.
 - Open: between unrelated texts the differences are still 60 % of a whole: most long views are unique to one text.

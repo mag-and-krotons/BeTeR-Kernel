@@ -12,7 +12,9 @@ static uint8_t *slurp(const char *path, uint64_t *n) {
     uint8_t *s = malloc((size_t)L + 1); *n = fread(s, 1, (size_t)L, f); fclose(f); return s;
 }
 static int openw(b_whole *W, const char *p) { if (b_open(W, p)) { fprintf(stderr, "cannot open whole %s\n", p); return 1; } return 0; }
+int b_node_main(int argc, char **argv);
 int main(int argc, char **argv) {
+    if (argc >= 2 && (!strcmp(argv[1], "node") || !strcmp(argv[1], "store"))) return b_node_main(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "beat")) {
         struct timespec t0, t1; b_acts = b_closures = bc_acts = 0; clock_gettime(CLOCK_MONOTONIC, &t0);
         int rc = main(argc - 1, argv + 1); clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -57,18 +59,20 @@ int main(int argc, char **argv) {
         printf("%016llx\n", (unsigned long long)bc_hash(&C)); return 0; }
     if (argc >= 5 && !strcmp(argv[1], "send")) {              /* b send counts.cnt message out.bm [still] */
         bc_counts C; uint64_t n, bits, after; if (bc_open(&C, argv[2])) { fprintf(stderr, "cannot open %s\n", argv[2]); return 1; }
-        uint8_t *m = slurp(argv[3], &n); int grow = !(argc >= 6 && !strcmp(argv[5], "still"));
-        if (!m || bc_send(&C, grow, m, n, argv[4], &bits, &after)) { fprintf(stderr, "cannot send\n"); return 1; }
-        printf("%llu symbols -> %llu bits (%.3f per symbol)%s; state after: %016llx\n", (unsigned long long)n, (unsigned long long)bits,
+        uint8_t *m = slurp(argv[3], &n); int grow = !(argc >= 6 && !strcmp(argv[5], "still")); const bc_counts *cs = &C;
+        if (!m || bc_send(&cs, 1, grow, m, n, argv[4], &bits)) { fprintf(stderr, "cannot send\n"); return 1; }
+        after = bc_state(&cs, 1);
+        printf("%llu symbols -> %llu bits (%.3f per symbol)%s; read against state %016llx\n", (unsigned long long)n, (unsigned long long)bits,
                (double)bits / (double)n, grow ? ", growing" : "", (unsigned long long)after); return 0;
     }
     if (argc >= 5 && !strcmp(argv[1], "receive")) {           /* b receive counts.cnt in.bm out [still] */
         bc_counts C; uint64_t n, after; uint8_t *m; if (bc_open(&C, argv[2])) { fprintf(stderr, "cannot open %s\n", argv[2]); return 1; }
-        int grow = !(argc >= 6 && !strcmp(argv[5], "still")), rc = bc_receive(&C, grow, argv[3], &m, &n, &after);
+        const bc_counts *cs = &C; int grow = !(argc >= 6 && !strcmp(argv[5], "still")), rc = bc_receive(&cs, 1, grow, argv[3], &m, &n);
+        after = bc_state(&cs, 1);
         if (rc == -3) { fprintf(stderr, "refused: the message was read against another state\n"); return 3; }
         if (rc) { fprintf(stderr, "cannot receive (%d)\n", rc); return 1; }
         FILE *o = fopen(argv[4], "wb"); fwrite(m, 1, n, o); fclose(o);
-        printf("%llu symbols received; state after: %016llx\n", (unsigned long long)n, (unsigned long long)after); return 0;
+        printf("%llu symbols received; read against state %016llx\n", (unsigned long long)n, (unsigned long long)after); return 0;
     }
     if (argc >= 6 && !strcmp(argv[1], "audit")) {             /* b audit whole.bin source "text" pos */
         b_whole W; if (openw(&W, argv[2])) return 1; uint64_t n; uint8_t *src = slurp(argv[3], &n);

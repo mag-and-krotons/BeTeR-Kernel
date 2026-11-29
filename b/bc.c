@@ -34,11 +34,12 @@ static int from_counted(const pair *p, uint64_t m, bc_table *T) {      /* p sort
 }
 int bc_build(const uint8_t *s, uint64_t n, bc_counts *C) {
     memset(C, 0, sizeof *C);
-    pair *p = malloc(n * sizeof *p); if (!p) return -1;
+    pair *p = malloc((n ? n : 1) * sizeof *p); if (!p) return -1;
     for (int a = 0; a < BC_ORDERS; a++) {
-        for (uint64_t t = 0; t < n; t++) { p[t].k = ctx(s, n, t, a, 1); p[t].s = s[t]; }
-        qsort(p, n, sizeof *p, paircmp);
-        if (from_counted(p, n, &C->t[a])) return -1;
+        uint64_t m = 0;
+        for (uint64_t t = (uint64_t)a; t < n; t++) { p[m].k = ctx(s, n, t, a, 0); p[m].s = s[t]; m++; }
+        qsort(p, m, sizeof *p, paircmp);
+        if (from_counted(p, m, &C->t[a])) return -1;
     }
     free(p); return 0;
 }
@@ -147,16 +148,32 @@ uint64_t bc_grow_hash(const bc_counts *C, const bc_grow *g) {
     for (uint64_t i = 0; i < m; i++) { h = fnv(h, &v[i].k, 8); h = fnv(h, &v[i].s, 4); h = fnv(h, &v[i].c, 4); }
     free(v); return h;
 }
-void bc_freq(const bc_counts *C, const bc_grow *g, const uint8_t *s, uint64_t t, uint32_t F[256]) {
+static int u64cmp(const void *x, const void *y) { uint64_t a = *(const uint64_t *)x, b = *(const uint64_t *)y; return a < b ? -1 : a > b; }
+uint64_t bc_state(const bc_counts *const *C, int nc) {
+    uint64_t *id = malloc((nc ? nc : 1) * 8), h = 1469598103934665603ULL;
+    for (int i = 0; i < nc; i++) id[i] = bc_hash(C[i]);
+    qsort(id, (size_t)nc, 8, u64cmp);
+    for (int i = 0; i < nc; i++) if (!i || id[i] != id[i - 1]) h = fnv(h, &id[i], 8);
+    free(id); return h;
+}
+void bc_freq(const bc_counts *const *CC, int nc, const bc_grow *g, const uint8_t *s, uint64_t t, uint32_t F[256]) {
     uint64_t S = 256; for (int x = 0; x < 256; x++) F[x] = 1;
     uint32_t c[256]; uint8_t touched[256]; int nt;
     for (int a = 0; a < BC_ORDERS && (uint64_t)a <= t; a++) {         /* the empty view first, the longest last */
-        uint64_t k = ctx(s, 0, t, a, 0), N = 0, u = 0; bc_acts++; nt = 0;
-        const bc_table *T = &C->t[a]; uint64_t lo = 0, hi = T->n;
-        while (lo < hi) {
-            uint64_t mid = lo + (hi - lo) / 2;
-            if (T->k[mid] == k) { for (uint32_t i = T->off[mid]; i < T->off[mid + 1]; i++) { c[T->s[i]] = T->c[i]; touched[nt++] = T->s[i]; } break; }
-            if (T->k[mid] < k) lo = mid + 1; else hi = mid;
+        uint64_t k = ctx(s, 0, t, a, 0), N = 0, u = 0; nt = 0;
+        for (int src = 0; src < nc; src++) {
+            const bc_table *T = &CC[src]->t[a]; uint64_t lo = 0, hi = T->n; bc_acts++;
+            while (lo < hi) {
+                uint64_t mid = lo + (hi - lo) / 2;
+                if (T->k[mid] == k) {
+                    for (uint32_t i = T->off[mid]; i < T->off[mid + 1]; i++) {
+                        int x = T->s[i], seen = 0; for (int q = 0; q < nt; q++) if (touched[q] == x) { seen = 1; break; }
+                        if (seen) c[x] += T->c[i]; else { c[x] = T->c[i]; touched[nt++] = (uint8_t)x; }
+                    }
+                    break;
+                }
+                if (T->k[mid] < k) lo = mid + 1; else hi = mid;
+            }
         }
         if (g) { gview *v = view((bc_grow *)g, k, 0);
             if (v) for (int32_t j = v->head; j >= 0; j = g->nd[j].next) {
@@ -180,12 +197,12 @@ static void putb(bw *b, int v) { b->byte = (uint8_t)(b->byte << 1 | (v & 1)); b-
 typedef struct { FILE *f; int byte, nb; } br;
 static int getb(br *b) { if (!b->nb) { b->byte = fgetc(b->f); if (b->byte == EOF) return 0; b->nb = 8; } b->nb--; return (b->byte >> b->nb) & 1; }
 
-int bc_send(const bc_counts *C, int grow, const uint8_t *msg, uint64_t n, const char *out, uint64_t *bits, uint64_t *after) {
+int bc_send(const bc_counts *const *C, int nc, int grow, const uint8_t *msg, uint64_t n, const char *out, uint64_t *bits) {
     FILE *f = fopen(out, "wb"); if (!f) return -1;
-    uint64_t h = bc_hash(C); fwrite("BM", 1, 2, f); fputc(grow, f); fwrite(&h, 8, 1, f); fwrite(&n, 8, 1, f);
+    uint64_t h = bc_state(C, nc); fwrite("BM", 1, 2, f); fputc(grow, f); fwrite(&h, 8, 1, f); fwrite(&n, 8, 1, f);
     bw b = { f, 0, 0, 0 }; uint64_t low = 0, high = 0xFFFFFFFFULL, pend = 0; bc_grow *g = grow ? bc_grow_new() : NULL;
     for (uint64_t t = 0; t < n; t++) {
-        uint32_t F[256], cl = 0, T = 0; bc_freq(C, g, msg, t, F);
+        uint32_t F[256], cl = 0, T = 0; bc_freq(C, nc, g, msg, t, F);
         for (int x = 0; x < 256; x++) { if (x < msg[t]) cl += F[x]; T += F[x]; }
         uint64_t r = high - low + 1; high = low + r * (cl + F[msg[t]]) / T - 1; low = low + r * cl / T;
         for (;;) {
@@ -199,20 +216,20 @@ int bc_send(const bc_counts *C, int grow, const uint8_t *msg, uint64_t n, const 
     }
     pend++; { int v = low >= Q1; putb(&b, v); while (pend) { putb(&b, !v); pend--; } }
     while (b.nb) putb(&b, 0);
-    *bits = b.bits; *after = g ? bc_grow_hash(C, g) : h; bc_grow_free(g); return fclose(f);
+    *bits = b.bits; bc_grow_free(g); return fclose(f);
 }
-int bc_receive(const bc_counts *C, int grow, const char *in, uint8_t **msg, uint64_t *n, uint64_t *after) {
+int bc_receive(const bc_counts *const *C, int nc, int grow, const char *in, uint8_t **msg, uint64_t *n) {
     FILE *f = fopen(in, "rb"); if (!f) return -1;
     char mg[2]; uint64_t h; int gr;
     if (fread(mg, 1, 2, f) != 2 || mg[0] != 'B' || mg[1] != 'M') { fclose(f); return -2; }
     gr = fgetc(f); if (fread(&h, 8, 1, f) != 1 || fread(n, 8, 1, f) != 1) { fclose(f); return -2; }
-    if (h != bc_hash(C)) { fclose(f); return -3; }                    /* not the sender's state: refuse */
+    if (h != bc_state(C, nc)) { fclose(f); return -3; }                 /* not the sender's state: refuse */
     if (gr != grow) { fclose(f); return -4; }
     br b = { f, 0, 0 }; uint64_t low = 0, high = 0xFFFFFFFFULL, v = 0; bc_grow *g = grow ? bc_grow_new() : NULL;
     for (int i = 0; i < 32; i++) v = v << 1 | (uint64_t)getb(&b);
     uint8_t *m = malloc(*n ? *n : 1);
     for (uint64_t t = 0; t < *n; t++) {
-        uint32_t F[256], cum[257]; bc_freq(C, g, m, t, F); cum[0] = 0; for (int x = 0; x < 256; x++) cum[x + 1] = cum[x] + F[x];
+        uint32_t F[256], cum[257]; bc_freq(C, nc, g, m, t, F); cum[0] = 0; for (int x = 0; x < 256; x++) cum[x + 1] = cum[x] + F[x];
         uint64_t r = high - low + 1, count = ((v - low + 1) * cum[256] - 1) / r; int x = 0; while (x < 255 && cum[x + 1] <= count) x++;
         high = low + r * cum[x + 1] / cum[256] - 1; low = low + r * cum[x] / cum[256];
         for (;;) {
@@ -222,5 +239,5 @@ int bc_receive(const bc_counts *C, int grow, const char *in, uint8_t **msg, uint
         }
         m[t] = (uint8_t)x; if (g) bc_add(g, m, t);
     }
-    *msg = m; *after = g ? bc_grow_hash(C, g) : h; bc_grow_free(g); fclose(f); return 0;
+    *msg = m; bc_grow_free(g); fclose(f); return 0;
 }
