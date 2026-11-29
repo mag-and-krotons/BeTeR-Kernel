@@ -25,7 +25,12 @@ uint64_t bc_state(const bc_counts *const *C, int nc);
 /* frequencies (summing to at most 2^20) for the symbol after s[0..t): every source summed, plus what has grown */
 void     bc_freq(const bc_counts *const *C, int nc, const bc_grow *g, const uint8_t *s, uint64_t t, uint32_t F[256]);
 void     bc_add(bc_grow *g, const uint8_t *s, uint64_t t);       /* the symbol s[t] has passed */
-int      bc_send(const bc_counts *const *C, int nc, int grow, const uint8_t *msg, uint64_t n, const char *out, uint64_t *bits);
-int      bc_receive(const bc_counts *const *C, int nc, int grow, const char *in, uint8_t **msg, uint64_t *n);
+/* a source's own text, indexed by every closure of 12 symbols in it: where the reading can follow a text it holds */
+typedef struct { const uint8_t *s; uint64_t n; uint64_t *h, *p; uint64_t m; } bc_text;
+int      bc_text_index(bc_text *T, const uint8_t *s, uint64_t n);
+void     bc_text_free(bc_text *T);
+int      bc_send(const bc_counts *const *C, int nc, const bc_text *X, int nx, int grow, const uint8_t *msg, uint64_t n, const char *out, uint64_t *bits);
+int      bc_receive(const bc_counts *const *C, int nc, const bc_text *X, int nx, int grow, const char *in, uint8_t **msg, uint64_t *n);
+extern uint64_t bc_followed;                                     /* symbols read while following a held text */
 extern uint64_t bc_acts;
 #endif

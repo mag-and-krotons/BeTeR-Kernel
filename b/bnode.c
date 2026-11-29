@@ -22,7 +22,8 @@
 #include <time.h>
 
 #define MAXSRC 256
-typedef struct { int n; uint64_t id[MAXSRC]; bc_counts c[MAXSRC]; const bc_counts *p[MAXSRC]; char dir[512]; } store;
+typedef struct { int n; uint64_t id[MAXSRC]; bc_counts c[MAXSRC]; const bc_counts *p[MAXSRC]; bc_text x[MAXSRC]; char dir[512]; } store;
+static uint8_t *slurp(const char *path, uint64_t *n);
 
 static int store_load(store *S, const char *dir) {
     memset(S, 0, sizeof *S); snprintf(S->dir, sizeof S->dir, "%s", dir);
@@ -33,6 +34,8 @@ static int store_load(store *S, const char *dir) {
         if (bc_open(&S->c[S->n], path)) continue;
         uint64_t id = bc_hash(&S->c[S->n]);
         if (strtoull(e->d_name, NULL, 16) != id) { fprintf(stderr, "skipping %s: its content does not match its name\n", e->d_name); continue; }
+        char tp[1024]; uint64_t tn = 0; snprintf(tp, sizeof tp, "%s/%016llx.txt", dir, (unsigned long long)id);
+        uint8_t *txt = slurp(tp, &tn); if (txt) bc_text_index(&S->x[S->n], txt, tn); else memset(&S->x[S->n], 0, sizeof S->x[S->n]);
         S->id[S->n] = id; S->p[S->n] = &S->c[S->n]; S->n++;
     }
     closedir(d); return 0;
@@ -43,7 +46,9 @@ static uint8_t *slurp(const char *path, uint64_t *n) {
 }
 static uint64_t add_source(const char *dir, const uint8_t *s, uint64_t n) {
     bc_counts C; if (bc_build(s, n, &C)) return 0; uint64_t id = bc_hash(&C);
-    char path[1024]; snprintf(path, sizeof path, "%s/%016llx.cnt", dir, (unsigned long long)id); bc_save(&C, path); return id;
+    char path[1024]; snprintf(path, sizeof path, "%s/%016llx.cnt", dir, (unsigned long long)id); bc_save(&C, path);
+    snprintf(path, sizeof path, "%s/%016llx.txt", dir, (unsigned long long)id); FILE *f = fopen(path, "wb"); fwrite(s, 1, n, f); fclose(f);
+    return id;
 }
 /* ---- the wire ---- */
 static int wr(int fd, const void *b, size_t n) { const char *p = b; while (n) { ssize_t k = write(fd, p, n); if (k <= 0) return -1; p += k; n -= (size_t)k; } return 0; }
@@ -56,7 +61,7 @@ static int send_missing(int fd, const store *S, const uint64_t *theirs, uint32_t
     for (int i = 0; i < S->n; i++) {
         int found = 0; for (uint32_t j = 0; j < nt; j++) if (theirs[j] == S->id[i]) found = 1;
         if (found) continue;
-        char path[1024]; snprintf(path, sizeof path, "%s/%016llx.cnt", S->dir, (unsigned long long)S->id[i]);
+        char path[1024]; snprintf(path, sizeof path, "%s/%016llx.txt", S->dir, (unsigned long long)S->id[i]);
         uint64_t len; uint8_t *b = slurp(path, &len);
         if (wr(fd, &S->id[i], 8) || wr(fd, &len, 8) || wr(fd, b, len)) return -1;
         sent_bytes += 16 + len; free(b); (*count)++;
@@ -67,11 +72,9 @@ static int recv_sources(int fd, const char *dir, int *count) {
     *count = 0;
     for (;;) {
         uint64_t id, len; if (rd(fd, &id, 8)) return -1; if (!id) return 0; if (rd(fd, &len, 8)) return -1;
-        uint8_t *b = malloc(len); if (rd(fd, b, len)) return -1;
-        char tmp[1024], path[1024]; snprintf(tmp, sizeof tmp, "%s/incoming.tmp", dir); snprintf(path, sizeof path, "%s/%016llx.cnt", dir, (unsigned long long)id);
-        FILE *f = fopen(tmp, "wb"); fwrite(b, 1, len, f); fclose(f); free(b);
-        bc_counts C; if (bc_open(&C, tmp) || bc_hash(&C) != id) { fprintf(stderr, "a source arrived that does not match its name: refused\n"); remove(tmp); continue; }
-        rename(tmp, path); (*count)++;
+        uint8_t *b = malloc(len ? len : 1); if (rd(fd, b, len)) return -1;
+        bc_counts C; if (bc_build(b, len, &C) || bc_hash(&C) != id) { fprintf(stderr, "a source arrived whose text does not give its name: refused\n"); free(b); continue; }
+        add_source(dir, b, len); free(b); (*count)++;
     }
 }
 static int sync_as(int fd, store *S, int client) {
@@ -82,8 +85,9 @@ static int sync_as(int fd, store *S, int client) {
     printf("  synced: sent %d sources, received %d; state %016llx (%d sources)\n", out, in, (unsigned long long)bc_state(S->p, S->n), S->n);
     return 0;
 }
+static const bc_text *texts(const store *S) { return S->x; }
 int b_node_main(int argc, char **argv) {
-    store S;
+    static store S;
     if (argc >= 5 && !strcmp(argv[1], "store") && !strcmp(argv[2], "add")) {
         uint64_t n; uint8_t *s = slurp(argv[4], &n); if (!s) { perror(argv[4]); return 1; }
         printf("%016llx\n", (unsigned long long)add_source(argv[3], s, n)); return 0;
@@ -104,7 +108,7 @@ int b_node_main(int argc, char **argv) {
             uint8_t op; if (rd(fd, &op, 1) || op == 'Q') break;
             uint64_t len; rd(fd, &len, 8); uint8_t *b = malloc(len); rd(fd, b, len);
             char tmp[1024]; snprintf(tmp, sizeof tmp, "%s/message.bm", argv[5]); FILE *f = fopen(tmp, "wb"); fwrite(b, 1, len, f); fclose(f); free(b);
-            uint8_t *m; uint64_t n; int rc = bc_receive(S.p, S.n, 1, tmp, &m, &n); uint64_t st = 0;
+            uint8_t *m; uint64_t n; int rc = bc_receive(S.p, S.n, texts(&S), S.n, 1, tmp, &m, &n); uint64_t st = 0;
             if (rc == 0) {
                 char out[1024]; snprintf(out, sizeof out, "%s/received.txt", argv[5]); f = fopen(out, "wb"); fwrite(m, 1, n, f); fclose(f);
                 add_source(S.dir, m, n); char dir[512]; snprintf(dir, sizeof dir, "%s", S.dir); store_load(&S, dir); st = bc_state(S.p, S.n);
@@ -127,12 +131,12 @@ int b_node_main(int argc, char **argv) {
         if (sync_as(fd, &S, 1)) { fprintf(stderr, "sync failed\n"); return 1; }
         if (!strcmp(argv[2], "send") && argc >= 7) {
             uint64_t n, bits, len; uint8_t *m = slurp(argv[6], &n); char tmp[1024]; snprintf(tmp, sizeof tmp, "%s/outgoing.bm", S.dir);
-            bc_send(S.p, S.n, 1, m, n, tmp, &bits); uint8_t *b = slurp(tmp, &len); remove(tmp);
+            bc_send(S.p, S.n, texts(&S), S.n, 1, m, n, tmp, &bits); uint8_t *b = slurp(tmp, &len); remove(tmp);
             uint8_t op = 'M'; wr(fd, &op, 1); wr(fd, &len, 8); wr(fd, b, len); sent_bytes += 9 + len;
             uint64_t theirs; rd(fd, &theirs, 8);
             add_source(S.dir, m, n); char dir[512]; snprintf(dir, sizeof dir, "%s", S.dir); store_load(&S, dir); uint64_t mine = bc_state(S.p, S.n);
-            printf("  sent %llu symbols as %llu bytes (%.3f bits per symbol); their state %016llx, mine %016llx: %s\n",
-                   (unsigned long long)n, (unsigned long long)len, 8.0 * (double)len / (double)n, (unsigned long long)theirs, (unsigned long long)mine,
+            printf("  sent %llu symbols as %llu bytes (%.3f bits per symbol; %llu read while following a held text); their state %016llx, mine %016llx: %s\n",
+                   (unsigned long long)n, (unsigned long long)len, 8.0 * (double)len / (double)n, (unsigned long long)bc_followed, (unsigned long long)theirs, (unsigned long long)mine,
                    theirs == mine ? "the same" : "DIFFERENT");
         }
         uint8_t q = 'Q'; wr(fd, &q, 1); close(fd);

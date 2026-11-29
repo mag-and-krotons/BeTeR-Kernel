@@ -75,6 +75,23 @@ F (the closure flag), R (the symbol read).
 
   Under `among`, everything returned is a convention Webster never used: WikiText's ` @-@ ` and ` @.@ `, em and en
   dashes, and its runs of spaces. Under `peak`, headings (`= = …`) and names (Luoyang, Hebei, Parry) return too.
-- Open: a text both sides already hold should cost almost nothing; with views of at most 5 symbols it still costs
-  1.70 bits per symbol.
+- **Following held texts** (`follow_tests.sh`, `node_follow.sh`). Each source keeps its own text; syncing sends only
+  the text, and the receiver derives the counts and accepts the source only if they hash to its name. When the last 12
+  symbols (one closure) stand somewhere in a held text, or earlier in the message itself, the reading follows that place
+  and raises what came next there to how often following has held, counted as the message passes, separately by
+  match length, by whether the counts' own favourite agrees, and by how strongly the counts already expect it; it never
+  lowers a symbol below the counts' own estimate. Every round trip identical; sender and receiver in the same state.
+
+  | 2,378,130 bytes of Wikipedia | before following | following |
+  |---|---|---|
+  | from an empty state, growing | 552,377 | **542,747** |
+  | from Webster's counts, growing | 611,640 | **587,699** |
+  | the message twice over | | 543,491 (the second copy: 744 bytes) |
+  | between two nodes holding Webster's three sources | 611,640 | 588,454 |
+  | the same text again, between the same nodes | 506,608 | **141** |
+  | bzip2 -9 / xz -9 | 596,621 / 619,816 | |
+
+  `B_TRACE=1 b send …` shows, cell by cell, where following saved or cost bits; the first, cruder versions lost up to
+  105,000 bits where short matches disagreed with the counts, and that is what the split by agreement and expectation
+  removed.
 - Open: between unrelated texts the differences are still 60 % of a whole: most long views are unique to one text.

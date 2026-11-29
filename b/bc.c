@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <math.h>
 
 uint64_t bc_acts = 0;
 #define TOTAL (1u << 20)
@@ -197,12 +198,95 @@ static void putb(bw *b, int v) { b->byte = (uint8_t)(b->byte << 1 | (v & 1)); b-
 typedef struct { FILE *f; int byte, nb; } br;
 static int getb(br *b) { if (!b->nb) { b->byte = fgetc(b->f); if (b->byte == EOF) return 0; b->nb = 8; } b->nb--; return (b->byte >> b->nb) & 1; }
 
-int bc_send(const bc_counts *const *C, int nc, int grow, const uint8_t *msg, uint64_t n, const char *out, uint64_t *bits) {
+/* ---- following a text already held: the last 12 symbols (one closure) find where they stood before ---- */
+#define CLOSE 12
+uint64_t bc_followed = 0;
+static uint64_t h12(const uint8_t *s) { uint64_t h = 1469598103934665603ULL; for (int i = 0; i < CLOSE; i++) { h ^= s[i]; h *= 1099511628211ULL; } return h; }
+typedef struct { uint64_t h, p; } hp;
+static int hpcmp(const void *x, const void *y) { const hp *a = x, *b = y; return a->h < b->h ? -1 : a->h > b->h ? 1 : (a->p < b->p ? -1 : a->p > b->p); }
+int bc_text_index(bc_text *T, const uint8_t *s, uint64_t n) {
+    memset(T, 0, sizeof *T); T->s = s; T->n = n; if (n <= CLOSE) return 0;
+    uint64_t m = n - CLOSE; hp *v = malloc(m * sizeof *v); if (!v) return -1;
+    for (uint64_t p = CLOSE; p < n; p++) { v[p - CLOSE].h = h12(s + p - CLOSE); v[p - CLOSE].p = p; }   /* p: the symbol that followed */
+    qsort(v, m, sizeof *v, hpcmp);
+    T->h = malloc(m * 8); T->p = malloc(m * 8); uint64_t u = 0;
+    for (uint64_t i = 0; i < m; i++) if (!i || v[i].h != v[i - 1].h) { T->h[u] = v[i].h; T->p[u] = v[i].p; u++; }      /* first place */
+    T->m = u; free(v); return 0;
+}
+void bc_text_free(bc_text *T) { free(T->h); free(T->p); memset(T, 0, sizeof *T); }
+typedef struct { uint64_t *h, *p; uint64_t cap, n; } seen;                 /* the message's own closures, as it passes */
+static void seen_put(seen *S, uint64_t h, uint64_t p) {
+    if (S->n * 2 >= S->cap) {
+        uint64_t oc = S->cap, *oh = S->h, *op = S->p; S->cap = oc ? oc * 2 : 1 << 16; S->h = calloc(S->cap, 8); S->p = calloc(S->cap, 8); S->n = 0;
+        for (uint64_t i = 0; i < oc; i++) if (op[i]) seen_put(S, oh[i], op[i]);
+        free(oh); free(op);
+    }
+    uint64_t i = mix(h) & (S->cap - 1);
+    while (S->p[i] && S->h[i] != h) i = (i + 1) & (S->cap - 1);
+    if (!S->p[i]) { S->h[i] = h; S->n++; }
+    S->p[i] = p;                                                            /* the most recent place */
+}
+static uint64_t seen_get(const seen *S, uint64_t h) {
+    if (!S->cap) return 0;
+    uint64_t i = mix(h) & (S->cap - 1);
+    while (S->p[i]) { if (S->h[i] == h) return S->p[i]; i = (i + 1) & (S->cap - 1); }
+    return 0;
+}
+typedef struct { const uint8_t *s; uint64_t p, len; int L, at; uint32_t hit[64], tried[64]; } follow;  /* following s at p for L symbols; how often it held,
+                                                                       by length and by whether the counts' favourite agreed */
+static int bucket(int L) { int b = (L - CLOSE) / 4; return b > 7 ? 7 : b; }
+/* after symbol t of m has passed: keep following if it matched; otherwise look for a place to follow */
+static void step_follow(follow *f, seen *S, const bc_text *X, int nx, const uint8_t *m, uint64_t t) {
+    int ok = f->L && f->p < f->len && f->s[f->p] == m[t];
+    if (f->L && f->p < f->len) { f->tried[f->at]++; f->hit[f->at] += ok; }
+    if (ok) { f->p++; if (f->L < 1000) f->L++; }
+    else f->L = 0;
+    if (t + 1 < CLOSE) return;
+    uint64_t h = h12(m + t + 1 - CLOSE);
+    if (!f->L) {
+        uint64_t q = seen_get(S, h);
+        if (q && !memcmp(m + q - CLOSE, m + t + 1 - CLOSE, CLOSE)) { f->s = m; f->p = q; f->len = t + 1; f->L = CLOSE; }
+        else for (int i = 0; i < nx && !f->L; i++) {
+            const bc_text *T = &X[i]; uint64_t lo = 0, hi = T->m;
+            while (lo < hi) { uint64_t mid = lo + (hi - lo) / 2; if (T->h[mid] < h) lo = mid + 1; else hi = mid; }
+            if (lo < T->m && T->h[lo] == h && !memcmp(T->s + T->p[lo] - CLOSE, m + t + 1 - CLOSE, CLOSE)) { f->s = T->s; f->p = T->p[lo]; f->len = T->n; f->L = CLOSE; }
+        }
+    }
+    if (f->s == m) f->len = t + 1;
+    seen_put(S, h, t + 1);
+}
+/* raise the followed symbol to how often following has held, at this length, with the counts' favourite agreeing or
+   not, and with the counts expecting it to a quarter, a half, three quarters or more: (hit + 1) / (tried + 2);
+   never lower it below what the counts alone gave it */
+static void lean(uint32_t F[256], follow *f) {
+    if (!f->L || f->p >= f->len) return;
+    int y = f->s[f->p], top = 0; uint64_t room = TOTAL - 256, S = 0;
+    for (int x = 0; x < 256; x++) { S += F[x]; if (F[x] > F[top]) top = x; }
+    uint64_t wy = (uint64_t)F[y] * room / S; int band = (int)(wy * 4 / room); if (band > 3) band = 3;   /* how much the counts expect it */
+    f->at = (bucket(f->L) * 2 + (top == y)) * 4 + band;
+    uint64_t W = room * (f->hit[f->at] + 1) / ((uint64_t)f->tried[f->at] + 2);
+    if (W <= wy) return;                                         /* the counts already expect it as much */
+    uint64_t R = room - W, So = S - F[y], sum = 0;
+    for (int x = 0; x < 256; x++) if (x != y) { F[x] = 1 + (uint32_t)(So ? (uint64_t)F[x] * R / So : 0); sum += F[x]; }
+    F[y] = (uint32_t)(TOTAL - sum > W ? W : TOTAL - sum);
+}
+
+int bc_send(const bc_counts *const *C, int nc, const bc_text *X, int nx, int grow, const uint8_t *msg, uint64_t n, const char *out, uint64_t *bits) {
     FILE *f = fopen(out, "wb"); if (!f) return -1;
     uint64_t h = bc_state(C, nc); fwrite("BM", 1, 2, f); fputc(grow, f); fwrite(&h, 8, 1, f); fwrite(&n, 8, 1, f);
     bw b = { f, 0, 0, 0 }; uint64_t low = 0, high = 0xFFFFFFFFULL, pend = 0; bc_grow *g = grow ? bc_grow_new() : NULL;
+    follow fo = { 0 }; seen S = { 0 };
+    int trace = getenv("B_TRACE") != NULL; double tr_bits[16] = { 0 }; uint64_t tr_n[16] = { 0 }, tr_right[16] = { 0 };
     for (uint64_t t = 0; t < n; t++) {
         uint32_t F[256], cl = 0, T = 0; bc_freq(C, nc, g, msg, t, F);
+        uint32_t F0[256]; int on = fo.L && fo.p < fo.len, bk = on ? bucket(fo.L) : 0, agree = 0;
+        if (trace && on) { memcpy(F0, F, sizeof F0); int top = 0; for (int x = 1; x < 256; x++) if (F[x] > F[top]) top = x; agree = top == fo.s[fo.p]; }
+        lean(F, &fo); bc_followed += fo.L > 0;
+        if (trace && on) {
+            double S0 = 0, S1 = 0; for (int x = 0; x < 256; x++) { S0 += F0[x]; S1 += F[x]; }
+            double d = log2(F0[msg[t]] / S0) - log2(F[msg[t]] / S1);       /* bits the lean cost here (negative: saved) */
+            int i = bk * 2 + agree; (void)fo.at; tr_n[i]++; tr_bits[i] += d; tr_right[i] += fo.s[fo.p] == msg[t];
+        }
         for (int x = 0; x < 256; x++) { if (x < msg[t]) cl += F[x]; T += F[x]; }
         uint64_t r = high - low + 1; high = low + r * (cl + F[msg[t]]) / T - 1; low = low + r * cl / T;
         for (;;) {
@@ -213,23 +297,30 @@ int bc_send(const bc_counts *const *C, int nc, int grow, const uint8_t *msg, uin
             low <<= 1; high = high << 1 | 1;
         }
         if (g) bc_add(g, msg, t);
+        step_follow(&fo, &S, X, nx, msg, t);
     }
     pend++; { int v = low >= Q1; putb(&b, v); while (pend) { putb(&b, !v); pend--; } }
     while (b.nb) putb(&b, 0);
-    *bits = b.bits; bc_grow_free(g); return fclose(f);
+    if (trace) for (int i = 0; i < 16; i++) if (tr_n[i])
+        fprintf(stderr, "length %2d-%-2d counts' favourite %-9s: %8llu symbols, following right %5.1f%%, lean cost %+9.0f bits\n",
+                CLOSE + 4 * (i / 2), i / 2 == 7 ? 999 : CLOSE + 4 * (i / 2) + 3, i % 2 ? "agrees" : "disagrees", (unsigned long long)tr_n[i],
+                100.0 * (double)tr_right[i] / (double)tr_n[i], tr_bits[i]);
+    *bits = b.bits; bc_grow_free(g); free(S.h); free(S.p); return fclose(f);
 }
-int bc_receive(const bc_counts *const *C, int nc, int grow, const char *in, uint8_t **msg, uint64_t *n) {
+int bc_receive(const bc_counts *const *C, int nc, const bc_text *X, int nx, int grow, const char *in, uint8_t **msg, uint64_t *n) {
     FILE *f = fopen(in, "rb"); if (!f) return -1;
     char mg[2]; uint64_t h; int gr;
     if (fread(mg, 1, 2, f) != 2 || mg[0] != 'B' || mg[1] != 'M') { fclose(f); return -2; }
     gr = fgetc(f); if (fread(&h, 8, 1, f) != 1 || fread(n, 8, 1, f) != 1) { fclose(f); return -2; }
-    if (h != bc_state(C, nc)) { fclose(f); return -3; }                 /* not the sender's state: refuse */
+    if (h != bc_state(C, nc)) { fclose(f); return -3; }
     if (gr != grow) { fclose(f); return -4; }
     br b = { f, 0, 0 }; uint64_t low = 0, high = 0xFFFFFFFFULL, v = 0; bc_grow *g = grow ? bc_grow_new() : NULL;
+    follow fo = { 0 }; seen S = { 0 };
     for (int i = 0; i < 32; i++) v = v << 1 | (uint64_t)getb(&b);
     uint8_t *m = malloc(*n ? *n : 1);
     for (uint64_t t = 0; t < *n; t++) {
-        uint32_t F[256], cum[257]; bc_freq(C, nc, g, m, t, F); cum[0] = 0; for (int x = 0; x < 256; x++) cum[x + 1] = cum[x] + F[x];
+        uint32_t F[256], cum[257]; bc_freq(C, nc, g, m, t, F); lean(F, &fo);
+        cum[0] = 0; for (int x = 0; x < 256; x++) cum[x + 1] = cum[x] + F[x];
         uint64_t r = high - low + 1, count = ((v - low + 1) * cum[256] - 1) / r; int x = 0; while (x < 255 && cum[x + 1] <= count) x++;
         high = low + r * cum[x + 1] / cum[256] - 1; low = low + r * cum[x] / cum[256];
         for (;;) {
@@ -238,6 +329,7 @@ int bc_receive(const bc_counts *const *C, int nc, int grow, const char *in, uint
             low <<= 1; high = high << 1 | 1; v = v << 1 | (uint64_t)getb(&b);
         }
         m[t] = (uint8_t)x; if (g) bc_add(g, m, t);
+        step_follow(&fo, &S, X, nx, m, t);
     }
-    *msg = m; bc_grow_free(g); fclose(f); return 0;
+    *msg = m; bc_grow_free(g); free(S.h); free(S.p); fclose(f); return 0;
 }

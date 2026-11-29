@@ -61,14 +61,14 @@ int main(int argc, char **argv) {
     if (argc >= 5 && !strcmp(argv[1], "send")) {              /* b send counts.cnt message out.bm [still] */
         bc_counts C; uint64_t n, bits, after; if (bc_open(&C, argv[2])) { fprintf(stderr, "cannot open %s\n", argv[2]); return 1; }
         uint8_t *m = slurp(argv[3], &n); int grow = !(argc >= 6 && !strcmp(argv[5], "still")); const bc_counts *cs = &C;
-        if (!m || bc_send(&cs, 1, grow, m, n, argv[4], &bits)) { fprintf(stderr, "cannot send\n"); return 1; }
+        if (!m || bc_send(&cs, 1, NULL, 0, grow, m, n, argv[4], &bits)) { fprintf(stderr, "cannot send\n"); return 1; }
         after = bc_state(&cs, 1);
         printf("%llu symbols -> %llu bits (%.3f per symbol)%s; read against state %016llx\n", (unsigned long long)n, (unsigned long long)bits,
                (double)bits / (double)n, grow ? ", growing" : "", (unsigned long long)after); return 0;
     }
     if (argc >= 5 && !strcmp(argv[1], "receive")) {           /* b receive counts.cnt in.bm out [still] */
         bc_counts C; uint64_t n, after; uint8_t *m; if (bc_open(&C, argv[2])) { fprintf(stderr, "cannot open %s\n", argv[2]); return 1; }
-        const bc_counts *cs = &C; int grow = !(argc >= 6 && !strcmp(argv[5], "still")), rc = bc_receive(&cs, 1, grow, argv[3], &m, &n);
+        const bc_counts *cs = &C; int grow = !(argc >= 6 && !strcmp(argv[5], "still")), rc = bc_receive(&cs, 1, NULL, 0, grow, argv[3], &m, &n);
         after = bc_state(&cs, 1);
         if (rc == -3) { fprintf(stderr, "refused: the message was read against another state\n"); return 3; }
         if (rc) { fprintf(stderr, "cannot receive (%d)\n", rc); return 1; }
