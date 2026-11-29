@@ -11,6 +11,9 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "bc.h"
+#include "sha256.h"
+#include <sys/stat.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +24,7 @@
 #include <sys/socket.h>
 #include <time.h>
 
-#define MAXSRC 256
+#define MAXSRC 4096
 typedef struct { int n; uint64_t id[MAXSRC]; bc_counts c[MAXSRC]; const bc_counts *p[MAXSRC]; bc_text x[MAXSRC]; char dir[512]; } store;
 static uint8_t *slurp(const char *path, uint64_t *n);
 
@@ -85,8 +88,101 @@ static int sync_as(int fd, store *S, int client) {
     printf("  synced: sent %d sources, received %d; state %016llx (%d sources)\n", out, in, (unsigned long long)bc_state(S->p, S->n), S->n);
     return 0;
 }
+
+/* ---- releases: B carrying its own code ----
+   A release is a manifest, itself a source:  "B release 1" / "parent <sha256|none>" / "file <sha256> <source> <size> <path>"...
+   Its SHA-256 is the release's name. Files travel as sources; every file is checked against the manifest on checkout. */
+typedef struct { char path[512]; } fpath;
+static void walk(const char *root, const char *rel, fpath **v, int *n, int *cap) {
+    char dir[1024]; snprintf(dir, sizeof dir, "%s%s%s", root, *rel ? "/" : "", rel);
+    DIR *d = opendir(dir); if (!d) return; struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char r[512], full[1024]; snprintf(r, sizeof r, "%s%s%s", rel, *rel ? "/" : "", e->d_name); snprintf(full, sizeof full, "%s/%s", root, r);
+        struct stat st; if (stat(full, &st)) continue;
+        if (S_ISDIR(st.st_mode)) walk(root, r, v, n, cap);
+        else if (S_ISREG(st.st_mode)) { if (*n == *cap) { *cap = *cap ? *cap * 2 : 64; *v = realloc(*v, (size_t)*cap * sizeof **v); } snprintf((*v)[(*n)++].path, 512, "%s", r); }
+    }
+    closedir(d);
+}
+static int pathcmp(const void *a, const void *b) { return strcmp(((const fpath *)a)->path, ((const fpath *)b)->path); }
+static int mkdirs(const char *path) {                          /* every directory above a file */
+    char t[1024]; snprintf(t, sizeof t, "%s", path);
+    for (char *p = t + 1; *p; p++) if (*p == '/') { *p = 0; if (mkdir(t, 0755) && errno != EEXIST) return -1; *p = '/'; }
+    return 0;
+}
+static uint8_t *source_text(const char *dir, uint64_t id, uint64_t *n) {
+    char p[1024]; snprintf(p, sizeof p, "%s/%016llx.txt", dir, (unsigned long long)id); return slurp(p, n);
+}
+static int is_manifest(const uint8_t *s, uint64_t n) { return n >= 12 && !memcmp(s, "B release 1\n", 12); }
+/* find a release by a prefix of its name; returns its manifest text */
+static uint8_t *find_release(const store *S, const char *prefix, uint64_t *mn, char name[65]) {
+    for (int i = 0; i < S->n; i++) {
+        uint64_t n; uint8_t *t = source_text(S->dir, S->id[i], &n); if (!t) continue;
+        if (is_manifest(t, n)) { sha256_hex(t, n, name); if (!strncmp(name, prefix, strlen(prefix))) { *mn = n; return t; } }
+        free(t);
+    }
+    return NULL;
+}
+static int checkout(const store *S, const uint8_t *man, uint64_t mn, const char *out, int *files) {
+    char *m = malloc(mn + 1); memcpy(m, man, mn); m[mn] = 0; *files = 0; int bad = 0;
+    for (char *line = strtok(m, "\n"); line; line = strtok(NULL, "\n")) {
+        char hex[65], path[512]; unsigned long long id, size;
+        if (sscanf(line, "file %64s %llx %llu %511[^\n]", hex, &id, &size, path) != 4) continue;
+        uint64_t n; uint8_t *t = source_text(S->dir, (uint64_t)id, &n); char got[65];
+        if (!t) { fprintf(stderr, "  missing: %s\n", path); bad++; continue; }
+        sha256_hex(t, n, got);
+        if (strcmp(got, hex) || n != size) { fprintf(stderr, "  does not match the manifest: %s\n", path); bad++; free(t); continue; }
+        char full[1024]; snprintf(full, sizeof full, "%s/%s", out, path); mkdirs(full);
+        FILE *f = fopen(full, "wb"); fwrite(t, 1, n, f); fclose(f); free(t); (*files)++;
+    }
+    free(m); return bad;
+}
+static int release_main(int argc, char **argv) {
+    static store S;
+    if (argc >= 4 && !strcmp(argv[1], "release")) {           /* b release STORE DIR [PARENT] */
+        mkdir(argv[2], 0755); fpath *v = NULL; int nf = 0, cap = 0; walk(argv[3], "", &v, &nf, &cap); qsort(v, (size_t)nf, sizeof *v, pathcmp);
+        size_t mcap = 4096 + (size_t)nf * 700, ml = 0; char *man = malloc(mcap);
+        ml += (size_t)sprintf(man + ml, "B release 1\nparent %s\n", argc >= 5 ? argv[4] : "none");
+        for (int i = 0; i < nf; i++) {
+            char full[1024]; snprintf(full, sizeof full, "%s/%s", argv[3], v[i].path); uint64_t n; uint8_t *t = slurp(full, &n); if (!t) continue;
+            char hex[65]; sha256_hex(t, n, hex); uint64_t id = add_source(argv[2], t, n);
+            ml += (size_t)sprintf(man + ml, "file %s %016llx %llu %s\n", hex, (unsigned long long)id, (unsigned long long)n, v[i].path); free(t);
+        }
+        char name[65]; sha256_hex((uint8_t *)man, ml, name); add_source(argv[2], (uint8_t *)man, ml);
+        printf("release %s: %d files\n", name, nf); return 0;
+    }
+    if (argc >= 3 && !strcmp(argv[1], "releases")) {           /* b releases STORE */
+        if (store_load(&S, argv[2])) { perror(argv[2]); return 1; }
+        for (int i = 0; i < S.n; i++) {
+            uint64_t n; uint8_t *t = source_text(S.dir, S.id[i], &n); if (!t || !is_manifest(t, n)) { free(t); continue; }
+            char name[65], parent[80] = "?"; sha256_hex(t, n, name); sscanf((char *)t + 12, "parent %79s", parent);
+            int files = 0; for (uint64_t k = 0; k + 5 < n; k++) if (t[k] == '\n' && !memcmp(t + k + 1, "file ", 5)) files++;
+            printf("%s  %d files  parent %.16s\n", name, files, parent); free(t);
+        }
+        return 0;
+    }
+    if (argc >= 5 && (!strcmp(argv[1], "checkout") || !strcmp(argv[1], "rebuild"))) {   /* b checkout|rebuild STORE NAME OUT */
+        if (store_load(&S, argv[2])) { perror(argv[2]); return 1; }
+        uint64_t mn; char name[65]; uint8_t *man = find_release(&S, argv[3], &mn, name);
+        if (!man) { fprintf(stderr, "no release %s in %s\n", argv[3], argv[2]); return 1; }
+        mkdir(argv[4], 0755); int files, bad = checkout(&S, man, mn, argv[4], &files);
+        printf("release %.16s: %d files checked out and matched the manifest%s\n", name, files, bad ? "; SOME DID NOT" : "");
+        if (bad) return 1;
+        if (!strcmp(argv[1], "rebuild")) {
+            char cmd[1200]; snprintf(cmd, sizeof cmd, "make -s -C '%s' >/dev/null 2>&1", argv[4]);
+            if (system(cmd)) { fprintf(stderr, "build failed\n"); return 1; }
+            const char *bins[] = { "b", "basm" };
+            for (int i = 0; i < 2; i++) { char p[1024]; snprintf(p, sizeof p, "%s/%s", argv[4], bins[i]); uint64_t n; uint8_t *t = slurp(p, &n); char h[65];
+                if (t) { sha256_hex(t, n, h); printf("  built %-5s %s (%llu bytes)\n", bins[i], h, (unsigned long long)n); free(t); } }
+        }
+        return 0;
+    }
+    return -1;
+}
 static const bc_text *texts(const store *S) { return S->x; }
 int b_node_main(int argc, char **argv) {
+    { int rc = release_main(argc, argv); if (rc >= 0) return rc; }
     static store S;
     if (argc >= 5 && !strcmp(argv[1], "store") && !strcmp(argv[2], "add")) {
         uint64_t n; uint8_t *s = slurp(argv[4], &n); if (!s) { perror(argv[4]); return 1; }

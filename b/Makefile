@@ -3,8 +3,8 @@ CFLAGS ?= -O2 -std=c99 -Wall -Wextra
 
 all: b basm
 
-b: b.c bc.c bnode.c bmed.c bcli.c b.h bc.h bmed.h
-	$(CC) $(CFLAGS) -o b b.c bc.c bnode.c bmed.c bcli.c -lm
+b: b.c bc.c bnode.c bmed.c sha256.c bcli.c b.h bc.h bmed.h sha256.h
+	$(CC) $(CFLAGS) -o b b.c bc.c bnode.c bmed.c sha256.c bcli.c -lm
 
 basm: b.c bc.c bmed.c basm.c b.h bc.h bmed.h
 	$(CC) $(CFLAGS) -o basm b.c bc.c bmed.c basm.c -lm

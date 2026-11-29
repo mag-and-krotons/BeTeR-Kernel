@@ -21,6 +21,9 @@ and independent of order.
     ./b node serve PORT STORE OUT                # wait for a peer: sync, then receive messages
     ./b node send HOST PORT STORE message        # sync, then send only the remainder; both states must agree
     ./b mediate X.bin Y.bin message out among:1 peak:1   # pass what closes under both systems' conditions
+    ./b release STORE DIR [PARENT]               # B carries code: a manifest of SHA-256 names, itself a source
+    ./b releases STORE                           # the releases a store holds, with their parents
+    ./b rebuild STORE NAME OUT                   # check out, check every file, build, report the binaries' hashes
 
 ## The B assembly (`basm`)
 
@@ -95,3 +98,10 @@ F (the closure flag), R (the symbol read).
   105,000 bits where short matches disagreed with the counts, and that is what the split by agreement and expectation
   removed.
 - Open: between unrelated texts the differences are still 60 % of a whole: most long views are unique to one text.
+- **B carries itself** (`self_test.sh`). SHA-256 is written from FIPS 180-4 and matches its five standard test vectors.
+  A release is a manifest (`B release 1`, its parent, and each file's SHA-256, source name, size and path), itself a
+  source; its SHA-256 is the release's name. A node with an empty store synced release 1 of B's own code over TCP
+  (27 files, 28 sources), checked every file, and rebuilt it: the binaries' hashes equal those of a rebuild elsewhere
+  (`b` 65582e29…, `basm` 831f7e5b…). Release 2 changed one file and names release 1 as parent: the next sync carried
+  only 2 sources. A file tampered with in the store is caught at checkout, and the release is refused.
+
