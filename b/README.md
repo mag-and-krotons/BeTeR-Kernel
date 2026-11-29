@@ -104,4 +104,7 @@ F (the closure flag), R (the symbol read).
   (27 files, 28 sources), checked every file, and rebuilt it: the binaries' hashes equal those of a rebuild elsewhere
   (`b` 65582e29…, `basm` 831f7e5b…). Release 2 changed one file and names release 1 as parent: the next sync carried
   only 2 sources. A file tampered with in the store is caught at checkout, and the release is refused.
+- **Seeding with nothing but a shell**: `seed.sh STORE RELEASE OUT` checks out a release using only `sha256sum`,
+  verifying every file against the manifest; `make` then builds B. From B's store it rebuilt the same binaries
+  (`b` 65582e29…, `basm` 831f7e5b…).
 
