@@ -20,6 +20,7 @@ and independent of order.
     ./b store add STORE text.txt                 # a source, named by the hash of its counts
     ./b node serve PORT STORE OUT                # wait for a peer: sync, then receive messages
     ./b node send HOST PORT STORE message        # sync, then send only the remainder; both states must agree
+    ./b mediate X.bin Y.bin message out among:1 peak:1   # pass what closes under both systems' conditions
 
 ## The B assembly (`basm`)
 
@@ -28,6 +29,7 @@ F (the closure flag), R (the symbol read).
 
     STREAM Sd "path"   TEXT Sd "text"   BUILD Wd Ss   WHOLE Wd "path"   SAVE Ws "path"
     MERGE Wd Wa Wb     DIFF Wd Wa Wb    READ Ws Sx pos   SAME Wa Wb   HASH Ws
+    COND Wn among|peak k   MEDIATE Wx Wy Sm "prefix"
     COUNTS Cd Ss   CLOAD Cd "path"   SEND Cs Ss "out"   RECV Cs "in" Sd   AUDIT Ws Ss Sx pos
     PRINT "text"   SHOW   JMP L   JF L   JNF L   L:   HALT        ; comments
 
@@ -60,6 +62,19 @@ F (the closure flag), R (the symbol read).
   2,378,130 bytes of Wikipedia travel as 611,640 bytes; the receiver's text is identical, and both nodes add it as a
   source and reach the same state (d54f9b282d8c8dad). Sent again, the same text costs 506,608 bytes, and the state does
   not change: a source already held is not added twice.
+- **Mediation** (`med_test.sh`, `mediate.b`). Each system sets its own condition for reading a symbol (`among:k`: the
+  symbol is among what at least k observers return; `peak:k`: and it stands at the peak). Every symbol of a message is
+  read from its dot against both wholes; what closes under both passes, the rest returns to the sender marked by whose
+  definitions it failed. A system with itself passes 100 %; to a system holding nothing, 0 %. A Wikipedia passage
+  neither system has seen, between Webster (1913, raw) and Wikipedia (WikiText train), 30,000 symbols:
+
+  | conditions | passes | fails only Webster's | fails only Wikipedia's | fails both |
+  |---|---|---|---|---|
+  | among:1, among:1 | 99.15 % | 0.85 % | 0 % | 0 % |
+  | peak:1, peak:1 | 78.71 % | 17.22 % | 1.14 % | 2.93 % |
+
+  Under `among`, everything returned is a convention Webster never used: WikiText's ` @-@ ` and ` @.@ `, em and en
+  dashes, and its runs of spaces. Under `peak`, headings (`= = …`) and names (Luoyang, Hebei, Parry) return too.
 - Open: a text both sides already hold should cost almost nothing; with views of at most 5 symbols it still costs
   1.70 bits per symbol.
 - Open: between unrelated texts the differences are still 60 % of a whole: most long views are unique to one text.

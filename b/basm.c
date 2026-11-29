@@ -9,17 +9,20 @@
  *   COUNTS Cd Ss        how often each symbol followed each arriving view     CLOAD Cd "path"
  *   SEND Cs Ss "out"    only the remainder travels, both states growing   RECV Cs "in" Sd   F = 1 if accepted
  *   AUDIT Ws Ss Sx pos  where each observer of that symbol returns in source Ss
+ *   COND Wn among|peak k  the condition this whole's system sets for reading a symbol
+ *   MEDIATE Wx Wy Sm "prefix"   pass what closes under both conditions; F = 1 if all of it passed
  *   HASH Ws   PRINT "text"   SHOW    JMP L   JF L   JNF L   L:   HALT          ; comments
  */
 #define _POSIX_C_SOURCE 200809L
 #include "b.h"
 #include "bc.h"
+#include "bmed.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 typedef struct { uint8_t *s; uint64_t n; } stream;
-static b_whole W[8]; static int Wset[8]; static bc_counts C[8]; static stream S[8]; static int F = 0, R = -1;
+static b_whole W[8]; static int Wset[8]; static b_cond Cond[8] = { {0,1},{0,1},{0,1},{0,1},{0,1},{0,1},{0,1},{0,1} }; static bc_counts C[8]; static stream S[8]; static int F = 0, R = -1;
 static char *lines[4096]; static int nl = 0;
 static int tok(char *l, char *t[8]) {
     int k = 0; char *p = l;
@@ -73,6 +76,12 @@ int main(int argc, char **argv) {
             for (int o = 0; o < B_SHAPES; o++) { int a, bb; b_shape(o, &a, &bb); uint64_t want = b_key(q->s, q->n, qp, a, bb);
                 for (uint64_t u = 0; u < src->n; u++) if (sig[src->s[u]] == mx && mx && b_key(src->s, src->n, u, a, bb) == want) {
                     printf("  observer %d before, %d after: returns at %llu\n", a, bb, (unsigned long long)u); break; } } }
+        else if (!strcmp(op, "COND")) { int d = reg(t[1], 'W'); Cond[d].peak = !strcmp(t[2], "peak"); Cond[d].k = k > 3 ? atoi(t[3]) : 1; }
+        else if (!strcmp(op, "MEDIATE")) { int x = reg(t[1], 'W'), y = reg(t[2], 'W'); stream *m = &S[reg(t[3], 'S')];
+            uint8_t *v = malloc(m->n ? m->n : 1); b_mediate(&W[x], Cond[x], &W[y], Cond[y], m->s, m->n, v);
+            uint64_t pass = 0; char p[1024]; snprintf(p, sizeof p, "%s.received", t[4]); FILE *r = fopen(p, "wb");
+            for (uint64_t u = 0; u < m->n; u++) { pass += v[u] == 3; fputc(v[u] == 3 ? m->s[u] : 0, r); } fclose(r);
+            F = pass == m->n; printf("mediated %llu symbols: %llu pass\n", (unsigned long long)m->n, (unsigned long long)pass); free(v); }
         else if (!strcmp(op, "HASH")) printf("%016llx\n", (unsigned long long)b_hash(&W[reg(t[1], 'W')]));
         else if (!strcmp(op, "PRINT")) printf("%s\n", t[1]);
         else if (!strcmp(op, "SHOW")) { if (R >= 0) printf("read '%c'\n", R >= 32 && R < 127 ? R : '?'); else printf(F ? "read: several\n" : "read: nothing returns\n"); }

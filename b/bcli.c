@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "b.h"
 #include "bc.h"
+#include "bmed.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,9 +91,34 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    if (argc >= 6 && !strcmp(argv[1], "mediate")) {           /* b mediate X.bin Y.bin message prefix [condX] [condY] */
+        b_whole X, Y; if (openw(&X, argv[2]) || openw(&Y, argv[3])) return 1;
+        uint64_t n; uint8_t *m = slurp(argv[4], &n); b_cond cx = { 0, 1 }, cy = { 0, 1 };
+        if (argc >= 7 && b_cond_parse(argv[6], &cx)) { fprintf(stderr, "condition: among:k or peak:k\n"); return 2; }
+        if (argc >= 8 && b_cond_parse(argv[7], &cy)) { fprintf(stderr, "condition: among:k or peak:k\n"); return 2; }
+        uint8_t *v = malloc(n ? n : 1); b_mediate(&X, cx, &Y, cy, m, n, v);
+        uint64_t c[4] = { 0 }; for (uint64_t t = 0; t < n; t++) c[v[t]]++;
+        char p[1024]; snprintf(p, sizeof p, "%s.received", argv[5]); FILE *r = fopen(p, "wb");
+        for (uint64_t t = 0; t < n; t++) fputc(v[t] == 3 ? m[t] : 0, r);                       /* what did not pass: a gap */
+        fclose(r); snprintf(p, sizeof p, "%s.remainder", argv[5]); r = fopen(p, "w");
+        uint64_t spans = 0;
+        for (uint64_t t = 0; t < n;) {
+            if (v[t] == 3) { t++; continue; }
+            uint64_t s = t; int who = 0; while (t < n && v[t] != 3) { who |= (~v[t]) & 3; t++; }
+            fprintf(r, "%llu\t%llu\t%s\t", (unsigned long long)s, (unsigned long long)(t - s), who == 1 ? "sender" : who == 2 ? "receiver" : "both");
+            for (uint64_t i = s; i < t; i++) { fputc(m[i] == '\n' ? ' ' : m[i], r); }
+            fputc('\n', r); spans++;
+        }
+        fclose(r);
+        printf("%llu symbols: pass %.2f%% | fail only the sender's definitions %.2f%% | only the receiver's %.2f%% | both %.2f%% | %llu spans returned\n",
+               (unsigned long long)n, 100.0 * (double)c[3] / (double)n, 100.0 * (double)c[2] / (double)n, 100.0 * (double)c[1] / (double)n,
+               100.0 * (double)c[0] / (double)n, (unsigned long long)spans);
+        return 0;
+    }
     fprintf(stderr, "b build stream out.bin | read whole.bin stream index.bin out.bin | merge A B out | diff A B out |\n"
                     "  apply A delta out | hash whole.bin | ask whole.bin \"text\" pos | beat <command> |\n"
                     "  count stream out.cnt | chash counts.cnt | send counts.cnt message out.bm [still] |\n"
-                    "  receive counts.cnt in.bm out [still] | audit whole.bin source \"text\" pos\n");
+                    "  receive counts.cnt in.bm out [still] | audit whole.bin source \"text\" pos |\n"
+                    "  mediate X.bin Y.bin message prefix [among:k|peak:k] [among:k|peak:k]\n");
     return 2;
 }
