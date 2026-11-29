@@ -16,7 +16,8 @@ static int openw(b_whole *W, const char *p) { if (b_open(W, p)) { fprintf(stderr
 int b_node_main(int argc, char **argv);
 int main(int argc, char **argv) {
     if (argc >= 2 && (!strcmp(argv[1], "node") || !strcmp(argv[1], "store") || !strcmp(argv[1], "release") || !strcmp(argv[1], "releases")
-                      || !strcmp(argv[1], "checkout") || !strcmp(argv[1], "rebuild"))) return b_node_main(argc, argv);
+                      || !strcmp(argv[1], "checkout") || !strcmp(argv[1], "rebuild") || !strcmp(argv[1], "meet") || !strcmp(argv[1], "mail")
+                      || !strcmp(argv[1], "inbox") || !strcmp(argv[1], "id"))) return b_node_main(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "beat")) {
         struct timespec t0, t1; b_acts = b_closures = bc_acts = 0; clock_gettime(CLOCK_MONOTONIC, &t0);
         int rc = main(argc - 1, argv + 1); clock_gettime(CLOCK_MONOTONIC, &t1);

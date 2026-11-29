@@ -24,6 +24,9 @@ and independent of order.
     ./b release STORE DIR [PARENT]               # B carries code: a manifest of SHA-256 names, itself a source
     ./b releases STORE                           # the releases a store holds, with their parents
     ./b rebuild STORE NAME OUT                   # check out, check every file, build, report the binaries' hashes
+    ./b meet STORE [--listen PORT --for SECONDS] [--reach HOST:PORT]... [--reach-known]
+    ./b mail STORE @ID file                      # mail is a source: it travels with whoever meets
+    ./b inbox STORE   |   ./b id STORE
 
 ## The B assembly (`basm`)
 
@@ -107,4 +110,12 @@ F (the closure flag), R (the symbol read).
 - **Seeding with nothing but a shell**: `seed.sh STORE RELEASE OUT` checks out a release using only `sha256sum`,
   verifying every file against the manifest; `make` then builds B. From B's store it rebuilt the same binaries
   (`b` 65582e29…, `basm` 831f7e5b…).
+- **Equal nodes meeting** (`meet_test.sh`). No node serves and none must stay up: each decides whether to listen, for
+  how long, and whom to reach. Once two meet, each does the same: says who it is, where it can be reached if it
+  chooses, whom it knows and what it holds; each then sends what the other lacks as remainder against the sources both
+  hold (the lower id sends first: a rule on content, not a role), and each leaves knowing everyone the other knew.
+  P held a release of B and mail for R; P listened for 8 seconds, Q reached it, P stopped; later R listened, Q reached
+  it. P and R were never online together, yet R received the release and P's mail (29 sources, 92,408 bytes of text,
+  carried as about 33,600 bytes each hop), rebuilt the same binaries, and knew P's address. A second meeting sends only
+  the greetings (634 bytes).
 

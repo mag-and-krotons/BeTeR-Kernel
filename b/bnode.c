@@ -14,6 +14,8 @@
 #include "sha256.h"
 #include <sys/stat.h>
 #include <errno.h>
+#include <sys/select.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -180,9 +182,150 @@ static int release_main(int argc, char **argv) {
     }
     return -1;
 }
+
+/* ---- meeting: the one act between equal nodes ----
+   A node decides for itself whether to listen (and for how long) and whom to reach. Once two meet, each does the same:
+   says who it is, where it can be reached if it chooses, the peers it knows and the sources it holds; then each sends
+   what the other lacks, as remainder against the sources both already hold. The lower id sends first: a rule on
+   content, not a role. Mail is a source like any other, so it travels with whoever meets. */
+typedef struct { char id[65]; char addr[64]; } peer;
+static void node_id(const char *dir, char id[65]) {
+    char p[1024]; snprintf(p, sizeof p, "%s/node.id", dir); FILE *f = fopen(p, "r");
+    if (f && fscanf(f, "%64s", id) == 1) { fclose(f); return; }
+    if (f) fclose(f);
+    uint8_t seed[32]; FILE *r = fopen("/dev/urandom", "rb"); if (!r || fread(seed, 1, 32, r) != 32) { fprintf(stderr, "no randomness\n"); exit(1); } fclose(r);
+    sha256_hex(seed, 32, id); mkdir(dir, 0755); f = fopen(p, "w"); fprintf(f, "%s\n", id); fclose(f);
+}
+static int read_peers(const char *dir, peer *P, int max) {
+    char p[1024]; snprintf(p, sizeof p, "%s/peers.txt", dir); FILE *f = fopen(p, "r"); int n = 0; if (!f) return 0;
+    while (n < max && fscanf(f, "%64s %63s", P[n].id, P[n].addr) == 2) n++;
+    fclose(f); return n;
+}
+static void write_peers(const char *dir, const peer *P, int n) {
+    char p[1024]; snprintf(p, sizeof p, "%s/peers.txt", dir); FILE *f = fopen(p, "w");
+    for (int i = 0; i < n; i++) fprintf(f, "%s %s\n", P[i].id, P[i].addr[0] ? P[i].addr : "-");
+    fclose(f);
+}
+static int add_peer(peer *P, int n, int max, const char *id, const char *addr, const char *self) {
+    if (!strcmp(id, self)) return n;
+    for (int i = 0; i < n; i++) if (!strcmp(P[i].id, id)) { if (addr[0] && strcmp(addr, "-")) snprintf(P[i].addr, 64, "%s", addr); return n; }
+    if (n < max) { snprintf(P[n].id, 65, "%s", id); snprintf(P[n].addr, 64, "%s", addr[0] ? addr : "-"); n++; }
+    return n;
+}
+#define MAXPEERS 1024
+typedef struct { uint64_t wire; int got, gave; } tally;
+static int meet_on(int fd, const char *dir, const char *myaddr, tally *T) {
+    static store S; store_load(&S, dir); char me[65]; node_id(dir, me);
+    static peer P[MAXPEERS], Q[MAXPEERS]; int np = read_peers(dir, P, MAXPEERS);
+    /* 1. who each is, where it can be reached, whom it knows, what it holds: small, both write then read */
+    char addr[64] = { 0 }; snprintf(addr, 64, "%s", myaddr ? myaddr : "");
+    uint32_t k = (uint32_t)np, ns = (uint32_t)S.n;
+    if (wr(fd, me, 64) || wr(fd, addr, 64) || wr(fd, &k, 4) || wr(fd, P, sizeof(peer) * k) || wr(fd, &ns, 4) || wr(fd, S.id, 8 * ns)) return -1;
+    T->wire += 136 + sizeof(peer) * k + 8 * ns;
+    char them[65] = { 0 }, taddr[64]; uint32_t tk, tn; static uint64_t tid[MAXSRC];
+    if (rd(fd, them, 64) || rd(fd, taddr, 64) || rd(fd, &tk, 4) || tk > MAXPEERS || rd(fd, Q, sizeof(peer) * tk) || rd(fd, &tn, 4) || tn > MAXSRC || rd(fd, tid, 8 * tn)) return -1;
+    them[64] = 0; taddr[63] = 0;
+    /* 2. what both hold: the state every remainder is read against, the same on both sides */
+    static const bc_counts *ic[MAXSRC]; static bc_text ix[MAXSRC]; int ni = 0;
+    for (int i = 0; i < S.n; i++) for (uint32_t j = 0; j < tn; j++) if (tid[j] == S.id[i]) { ic[ni] = S.p[i]; ix[ni] = S.x[i]; ni++; break; }
+    /* 3. each sends what the other lacks; the lower id first */
+    int first = strcmp(me, them) < 0;
+    for (int round = 0; round < 2; round++) {
+        if ((round == 0) == first) {                           /* my turn to give */
+            for (int i = 0; i < S.n; i++) {
+                int held = 0; for (uint32_t j = 0; j < tn; j++) if (tid[j] == S.id[i]) { held = 1; break; }
+                if (held) continue;
+                uint64_t n, bits, len; uint8_t *t = source_text(dir, S.id[i], &n); if (!t) continue;
+                char tmp[1024]; snprintf(tmp, sizeof tmp, "%s/out.bm", dir);
+                bc_send(ic, ni, ix, ni, 1, t, n, tmp, &bits); free(t);
+                uint8_t *b = slurp(tmp, &len); remove(tmp);
+                if (wr(fd, &S.id[i], 8) || wr(fd, &len, 8) || wr(fd, b, len)) return -1;
+                T->wire += 16 + len; T->gave++; free(b);
+            }
+            uint64_t end = 0; if (wr(fd, &end, 8)) return -1; T->wire += 8;
+        } else {                                               /* my turn to take */
+            for (;;) {
+                uint64_t id, len; if (rd(fd, &id, 8)) return -1; if (!id) break; if (rd(fd, &len, 8)) return -1;
+                uint8_t *b = malloc(len ? len : 1); if (rd(fd, b, len)) return -1;
+                char tmp[1024]; snprintf(tmp, sizeof tmp, "%s/in.bm", dir); FILE *f = fopen(tmp, "wb"); fwrite(b, 1, len, f); fclose(f); free(b);
+                uint8_t *m; uint64_t mn; int rc = bc_receive(ic, ni, ix, ni, 1, tmp, &m, &mn); remove(tmp);
+                if (rc) { fprintf(stderr, "  a remainder that does not read against our shared state: refused\n"); continue; }
+                bc_counts C; if (bc_build(m, mn, &C) || bc_hash(&C) != id) { fprintf(stderr, "  a source that does not give its name: refused\n"); free(m); continue; }
+                add_source(dir, m, mn); free(m); T->got++;
+            }
+        }
+    }
+    /* 4. each leaves knowing everyone the other knew */
+    np = add_peer(P, np, MAXPEERS, them, taddr, me);
+    for (uint32_t i = 0; i < tk; i++) np = add_peer(P, np, MAXPEERS, Q[i].id, Q[i].addr, me);
+    write_peers(dir, P, np);
+    printf("  met %.12s: gave %d, got %d sources; %llu bytes from me on the wire; I now know %d peers\n",
+           them, T->gave, T->got, (unsigned long long)T->wire, np);
+    return 0;
+}
+static int meet_main(int argc, char **argv) {
+    /* b meet STORE [--listen PORT --for SECONDS] [--reach HOST:PORT]... [--reach-known] */
+    const char *dir = argv[2]; int port = 0, secs = 0, known = 0; const char *reach[64]; int nr = 0;
+    for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "--listen") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--for") && i + 1 < argc) secs = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--reach") && i + 1 < argc && nr < 64) reach[nr++] = argv[++i];
+        else if (!strcmp(argv[i], "--reach-known")) known = 1;
+    }
+    mkdir(dir, 0755); char me[65]; node_id(dir, me); char myaddr[64] = ""; if (port) snprintf(myaddr, 64, "127.0.0.1:%d", port);
+    printf("node %.12s (%s)\n", me, port ? "reachable while it chooses" : "not listening");
+    if (known) { static peer P[MAXPEERS]; int np = read_peers(dir, P, MAXPEERS); for (int i = 0; i < np && nr < 64; i++) if (strcmp(P[i].addr, "-")) reach[nr++] = strdup(P[i].addr); }
+    for (int i = 0; i < nr; i++) {
+        char host[64]; int pp; if (sscanf(reach[i], "%63[^:]:%d", host, &pp) != 2) continue;
+        struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)pp); inet_pton(AF_INET, host, &a.sin_addr);
+        int fd = socket(AF_INET, SOCK_STREAM, 0); if (connect(fd, (struct sockaddr *)&a, sizeof a)) { printf("  %s is not there now\n", reach[i]); close(fd); continue; }
+        tally T = { 0, 0, 0 }; meet_on(fd, dir, myaddr, &T); close(fd);
+    }
+    if (port && secs > 0) {
+        int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(ls, (struct sockaddr *)&a, sizeof a) || listen(ls, 8)) { perror("listen"); return 1; }
+        time_t until = time(NULL) + secs;
+        while (time(NULL) < until) {
+            fd_set r; FD_ZERO(&r); FD_SET(ls, &r); struct timeval tv = { 1, 0 };
+            if (select(ls + 1, &r, NULL, NULL, &tv) <= 0) continue;
+            int fd = accept(ls, NULL, NULL); if (fd < 0) continue;
+            tally T = { 0, 0, 0 }; meet_on(fd, dir, myaddr, &T); close(fd);
+        }
+        close(ls); printf("node %.12s stops listening, as it decided\n", me);
+    }
+    return 0;
+}
+static int mail_main(int argc, char **argv) {
+    char me[65]; node_id(argv[2], me);
+    if (!strcmp(argv[1], "mail") && argc >= 5) {               /* b mail STORE @TO file */
+        uint64_t n; uint8_t *body = slurp(argv[4], &n); if (!body) { perror(argv[4]); return 1; }
+        const char *to = argv[3][0] == '@' ? argv[3] + 1 : argv[3];
+        size_t hl = 64 + strlen(to) + 70; uint8_t *t = malloc(hl + n); int k = sprintf((char *)t, "B mail 1\nto %s\nfrom %s\n\n", to, me);
+        memcpy(t + k, body, n); uint64_t id = add_source(argv[2], t, (uint64_t)k + n);
+        printf("mail to @%.12s held as source %016llx; it travels with whoever meets\n", to, (unsigned long long)id); return 0;
+    }
+    if (!strcmp(argv[1], "inbox")) {                            /* b inbox STORE */
+        static store S; store_load(&S, argv[2]); int k = 0;
+        for (int i = 0; i < S.n; i++) {
+            uint64_t n; uint8_t *t = source_text(S.dir, S.id[i], &n); if (!t) continue;
+            char to[80] = "", from[80] = "";
+            if (n > 9 && !memcmp(t, "B mail 1\n", 9) && sscanf((char *)t + 9, "to %79s from %79s", to, from) == 2 && !strncmp(me, to, strlen(to))) {
+                char *body = strstr((char *)t, "\n\n"); printf("from @%.12s: %.*s", from, body ? (int)(n - (uint64_t)(body + 2 - (char *)t)) : 0, body ? body + 2 : ""); k++;
+            }
+            free(t);
+        }
+        if (!k) printf("no mail for @%.12s\n", me);
+        return 0;
+    }
+    if (!strcmp(argv[1], "id")) { printf("%s\n", me); return 0; }
+    return -1;
+}
 static const bc_text *texts(const store *S) { return S->x; }
 int b_node_main(int argc, char **argv) {
     { int rc = release_main(argc, argv); if (rc >= 0) return rc; }
+    if (argc >= 3 && !strcmp(argv[1], "meet")) return meet_main(argc, argv);
+    if (argc >= 3 && (!strcmp(argv[1], "mail") || !strcmp(argv[1], "inbox") || !strcmp(argv[1], "id"))) { int rc = mail_main(argc, argv); if (rc >= 0) return rc; }
     static store S;
     if (argc >= 5 && !strcmp(argv[1], "store") && !strcmp(argv[2], "add")) {
         uint64_t n; uint8_t *s = slurp(argv[4], &n); if (!s) { perror(argv[4]); return 1; }
