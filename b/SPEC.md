@@ -198,8 +198,12 @@ whole item before reading the other's.
 
 ## 8. Conformance
 
-`conformance.py` implements Sections 1–6 independently in Python, from this document alone. Run against a store
+`conformance.py` implements Sections 1-6 independently in Python, from this document alone. Run against a store
 made by the reference implementation, it must: rebuild every `.cnt` file byte for byte from its `.txt`; reproduce
 every source name and the state name; verify every manifest's SHA-256 values, sizes and source names; verify every
 signature; and decode a message coded by the reference implementation against the whole store, following its held
 texts, to the identical text.
+
+`pynode.py` adds Ed25519 signing, message encoding and a store, and implements the meeting (Section 7). A Python node
+meeting a reference node must: prove its key and accept the other's proof; give, coded against the shared state, every
+source the other lacks, and decode every source it lacks; and end, as the other does, on the same state name.

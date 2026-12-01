@@ -145,4 +145,9 @@ F (the closure flag), R (the symbol read).
   ascending order of name. It also made exact a fact about B's names: B's FNV starting value is 1469598103934665603,
   not the standard FNV-1a basis; it has been in every name from the first version and is kept, now stated.
   Not yet covered by the second implementation: the meeting (Section 7).
+- **A second node, meeting the first** (`pynode.py`). The Python implementation, given Ed25519 signing (matching RFC
+  8032's test vector), message encoding and a store, met a C node over TCP: each proved its key to the other; each gave
+  the source the other lacked as a remainder against the two they shared, and each decoded what the other coded; both
+  given sources arrived identical, and both nodes ended on the same state (22539c1e4189a15b). Every section of the
+  specification is now exercised by an implementation that shares no code with the reference.
 
