@@ -150,4 +150,10 @@ F (the closure flag), R (the symbol read).
   the source the other lacked as a remainder against the two they shared, and each decoded what the other coded; both
   given sources arrived identical, and both nodes ended on the same state (22539c1e4189a15b). Every section of the
   specification is now exercised by an implementation that shares no code with the reference.
+- **Two equal implementations, and carrying across routers** (`pynode.py`, `router_test.sh`). The Python node is a full
+  equal: it reaches or listens with the same meeting, keeps and shares its peers, and writes and verifies signed mail.
+  Nodes behind routers can reach out but cannot be reached. A (C) and Z (Python), never reachable and never online
+  together, exchanged signed mail both ways through a reachable C relay, each verifying the other's signature; A knows
+  Z but holds no address for it, since Z never claimed one. Through a reachable Python relay, A's signed mail reached R
+  (C), who never met A, and R and the relay ended on the same state (417af3ede19bac96).
 
