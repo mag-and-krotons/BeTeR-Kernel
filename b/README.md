@@ -1,5 +1,8 @@
 # b: the kernel on raw symbols
 
+**The specification is [SPEC.md](SPEC.md).** It defines every format, name, reading rule and exchange; a node built from it
+alone interoperates with this one.
+
 No alphabet, no words, no case folding: any stream of bytes, closing on itself. Every symbol is read from its own dot
 by 24 observers (a symbols before, b after, a, b <= 4, not both 0), superposed. Each whole keeps the order in which it
 first met its symbols as the record of its own construction; the views themselves are exact, so merging stays exact
@@ -132,4 +135,14 @@ F (the closure flag), R (the symbol read).
   outward with, found without sending a packet). Peers are reached by name or address, IPv4 or IPv6; an absent peer is
   given up after a few seconds, and a peer that vanishes ends its meeting cleanly. Over the machine's real address,
   Q met P and then R (reached by name); R learned P's real address through Q; the signed release arrived valid.
+- **The specification, tested by a second implementation** (`SPEC.md`, `conformance.py`). A Python implementation of
+  Sections 1-6, written from the specification alone, run against B's own store as made by the C program: all 55
+  count files rebuilt byte for byte and every name reproduced; the state name reproduced (858f6ac897676240); all 167
+  files in 5 releases matching their manifests; both signatures valid under an independent Ed25519; and a message coded
+  by C against the whole store, following its held texts, decoded to the identical 7,241 symbols.
+  Writing the specification found and fixed one real fault: nodes searched held texts in whatever order the operating
+  system listed them, so two machines could follow different texts and disagree; sources are now always searched in
+  ascending order of name. It also made exact a fact about B's names: B's FNV starting value is 1469598103934665603,
+  not the standard FNV-1a basis; it has been in every name from the first version and is kept, now stated.
+  Not yet covered by the second implementation: the meeting (Section 7).
 

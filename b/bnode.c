@@ -45,7 +45,15 @@ static int store_load(store *S, const char *dir) {
         uint8_t *txt = slurp(tp, &tn); if (txt) bc_text_index(&S->x[S->n], txt, tn); else memset(&S->x[S->n], 0, sizeof S->x[S->n]);
         S->id[S->n] = id; S->p[S->n] = &S->c[S->n]; S->n++;
     }
-    closedir(d); return 0;
+    closedir(d);
+    /* sources in ascending order of their names: every node searches held texts in the same order */
+    for (int i = 1; i < S->n; i++) for (int j = i; j > 0 && S->id[j - 1] > S->id[j]; j--) {
+        uint64_t ti = S->id[j]; S->id[j] = S->id[j - 1]; S->id[j - 1] = ti;
+        bc_counts tc = S->c[j]; S->c[j] = S->c[j - 1]; S->c[j - 1] = tc;
+        bc_text tx = S->x[j]; S->x[j] = S->x[j - 1]; S->x[j - 1] = tx;
+    }
+    for (int i = 0; i < S->n; i++) S->p[i] = &S->c[i];
+    return 0;
 }
 static uint8_t *slurp(const char *path, uint64_t *n) {
     FILE *f = fopen(path, "rb"); if (!f) return NULL; fseek(f, 0, SEEK_END); long L = ftell(f); fseek(f, 0, SEEK_SET);
@@ -427,6 +435,20 @@ int b_node_main(int argc, char **argv) {
     if (argc >= 5 && !strcmp(argv[1], "store") && !strcmp(argv[2], "add")) {
         uint64_t n; uint8_t *s = slurp(argv[4], &n); if (!s) { perror(argv[4]); return 1; }
         printf("%016llx\n", (unsigned long long)add_source(argv[3], s, n)); return 0;
+    }
+    if (argc >= 6 && !strcmp(argv[1], "store") && (!strcmp(argv[2], "send") || !strcmp(argv[2], "receive"))) {
+        /* b store send STORE message out.bm | b store receive STORE in.bm out: against every source, following held texts */
+        if (store_load(&S, argv[3])) { perror(argv[3]); return 1; }
+        if (!strcmp(argv[2], "send")) {
+            uint64_t n, bits; uint8_t *m = slurp(argv[4], &n); if (!m) { perror(argv[4]); return 1; }
+            bc_send(S.p, S.n, texts(&S), S.n, 1, m, n, argv[5], &bits);
+            printf("%llu symbols -> %llu bits against state %016llx (%d sources)\n", (unsigned long long)n, (unsigned long long)bits, (unsigned long long)bc_state(S.p, S.n), S.n);
+        } else {
+            uint8_t *m; uint64_t n; int rc = bc_receive(S.p, S.n, texts(&S), S.n, 1, argv[4], &m, &n);
+            if (rc) { fprintf(stderr, "refused (%d)\n", rc); return 3; }
+            FILE *f = fopen(argv[5], "wb"); fwrite(m, 1, n, f); fclose(f); printf("%llu symbols received\n", (unsigned long long)n);
+        }
+        return 0;
     }
     if (argc >= 4 && !strcmp(argv[1], "store") && !strcmp(argv[2], "state")) {
         if (store_load(&S, argv[3])) { perror(argv[3]); return 1; }
